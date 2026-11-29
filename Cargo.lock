@@ -49,7 +49,7 @@ dependencies = [
 [[package]]
 name = "apeiron"
 version = "0.1.0"
-source = "git+https://github.com/webfold-ai/apeiron?rev=85b404b8dc89903c5c588a2cd1d10bfa5b9e64bc#85b404b8dc89903c5c588a2cd1d10bfa5b9e64bc"
+source = "git+https://github.com/webfold-ai/apeiron?rev=e8dab3e1db6aa171c1981f75c59e46cfbc0e513a#e8dab3e1db6aa171c1981f75c59e46cfbc0e513a"
 dependencies = [
  "libc",
 ]
@@ -347,7 +347,7 @@ dependencies = [
 name = "console-ws-proxy"
 version = "0.1.0"
 dependencies = [
- "apeiron 0.1.0 (git+https://github.com/webfold-ai/apeiron?rev=85b404b8dc89903c5c588a2cd1d10bfa5b9e64bc)",
+ "apeiron 0.1.0 (git+https://github.com/webfold-ai/apeiron?rev=e8dab3e1db6aa171c1981f75c59e46cfbc0e513a)",
  "async-trait",
  "base64 0.21.7",
  "bytes",
@@ -664,7 +664,7 @@ name = "edge-lb"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "apeiron 0.1.0 (git+https://github.com/webfold-ai/apeiron?rev=85b404b8dc89903c5c588a2cd1d10bfa5b9e64bc)",
+ "apeiron 0.1.0 (git+https://github.com/webfold-ai/apeiron?rev=e8dab3e1db6aa171c1981f75c59e46cfbc0e513a)",
  "chrono",
  "http",
  "rcgen",
@@ -2770,7 +2770,7 @@ dependencies = [
 [[package]]
 name = "servelet-client"
 version = "0.1.0"
-source = "git+https://github.com/Ptyktos/servelet?rev=fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb#fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb"
+source = "git+https://github.com/webfold-ai/servelet?rev=fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb#fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb"
 dependencies = [
  "servelet-core",
  "tokio",
@@ -2780,7 +2780,7 @@ dependencies = [
 [[package]]
 name = "servelet-core"
 version = "0.1.0"
-source = "git+https://github.com/Ptyktos/servelet?rev=fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb#fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb"
+source = "git+https://github.com/webfold-ai/servelet?rev=fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb#fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb"
 dependencies = [
  "wirefold",
 ]
@@ -2788,7 +2788,7 @@ dependencies = [
 [[package]]
 name = "servelet-h1"
 version = "0.1.0"
-source = "git+https://github.com/Ptyktos/servelet?rev=fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb#fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb"
+source = "git+https://github.com/webfold-ai/servelet?rev=fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb#fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb"
 dependencies = [
  "servelet-core",
  "servelet-router",
@@ -2799,7 +2799,7 @@ dependencies = [
 [[package]]
 name = "servelet-router"
 version = "0.1.0"
-source = "git+https://github.com/Ptyktos/servelet?rev=fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb#fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb"
+source = "git+https://github.com/webfold-ai/servelet?rev=fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb#fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb"
 dependencies = [
  "servelet-core",
  "tokio",
@@ -2810,7 +2810,7 @@ dependencies = [
 [[package]]
 name = "servelet-tls"
 version = "0.1.0"
-source = "git+https://github.com/Ptyktos/servelet?rev=fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb#fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb"
+source = "git+https://github.com/webfold-ai/servelet?rev=fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb#fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb"
 dependencies = [
  "rustls",
  "rustls-pki-types",
@@ -3305,7 +3305,7 @@ dependencies = [
 name = "tas-lb"
 version = "0.1.0"
 dependencies = [
- "apeiron 0.1.0 (git+https://github.com/webfold-ai/apeiron?rev=85b404b8dc89903c5c588a2cd1d10bfa5b9e64bc)",
+ "apeiron 0.1.0 (git+https://github.com/webfold-ai/apeiron?rev=e8dab3e1db6aa171c1981f75c59e46cfbc0e513a)",
  "serde",
  "serde_json",
  "socket2",
@@ -3616,7 +3616,7 @@ dependencies = [
 name = "transport"
 version = "0.4.0"
 dependencies = [
- "apeiron 0.1.0 (git+https://github.com/webfold-ai/apeiron?rev=85b404b8dc89903c5c588a2cd1d10bfa5b9e64bc)",
+ "apeiron 0.1.0 (git+https://github.com/webfold-ai/apeiron?rev=e8dab3e1db6aa171c1981f75c59e46cfbc0e513a)",
  "aws-lc-rs",
  "bytes",
  "flate2",
