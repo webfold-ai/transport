@@ -63,7 +63,7 @@ LABEL org.opencontainers.image.title="meshd" \
       org.opencontainers.image.description="Internal service discovery: a pkarr relay and an authoritative DNS zone for dialkey-published services." \
       org.opencontainers.image.licenses="Apache-2.0"
 
-COPY --from=build /out/meshd /usr/local/bin/meshd
+COPY --from=build /out/meshd /bin/meshd
 # Records persist here. Owned by the image's non-root user (65532) so a fresh named volume is writable.
 COPY --from=build --chown=65532:65532 /out/data /var/lib/meshd
 
@@ -79,5 +79,5 @@ VOLUME ["/var/lib/meshd"]
 
 USER nonroot
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
-  CMD ["/usr/local/bin/meshd", "--healthcheck"]
-ENTRYPOINT ["/usr/local/bin/meshd"]
+  CMD ["/bin/meshd", "--healthcheck"]
+ENTRYPOINT ["/bin/meshd"]

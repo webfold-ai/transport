@@ -39,7 +39,7 @@ services:
       - ./allowed-keys.txt:/etc/meshd/allowed-keys.txt:ro
     # No curl and no shell in the image: the binary probes itself (GET /health on the relay).
     healthcheck:
-      test: ["CMD", "meshd", "--healthcheck"]
+      test: ["CMD", "/bin/meshd", "--healthcheck"]
       interval: 10s
       timeout: 3s
       retries: 3

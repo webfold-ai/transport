@@ -1,0 +1,50 @@
+# webfold-mesh guest (LXC 5466): meshd, the pkarr relay and the discovery DNS zone. LAN only.
+#
+# The ports and limits equal the running deployment (container wf-meshd); the difference is the
+# hardening that guest was missing: a noexec tmpfs on /tmp, and an image that is named by digest.
+#
+#   MESHD_IMAGE=meshd@sha256:<digest>  MESHD_LAN_ADDR=10.0.63.28  docker compose up -d
+#
+# Both variables are required: there is no default image tag (a tag moves, a digest does not) and no
+# default listen address (a default could be a wildcard). The relay is published on the LAN address
+# only, never 0.0.0.0. DNS stays on loopback. Reads are open by design; who may publish is decided by
+# the allowlist file. See README.md in this directory.
+name: webfold-mesh
+
+services:
+  meshd:
+    image: ${MESHD_IMAGE:?set MESHD_IMAGE to meshd@sha256:<digest>}
+    container_name: wf-meshd
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    ports:
+      - "${MESHD_LAN_ADDR:?set MESHD_LAN_ADDR to the guest LAN address}:6881:6881"
+      - "127.0.0.1:5353:5353/udp"
+      - "127.0.0.1:5353:5353/tcp"
+    environment:
+      MESHD_ZONE: mesh.internal
+      MESHD_ALLOW_KEYS_FILE: /etc/meshd/allowed-keys.txt
+      MESHD_MAX_KEYS: "10000"
+    volumes:
+      - meshd-data:/var/lib/meshd
+      - ./allowed-keys.txt:/etc/meshd/allowed-keys.txt:ro
+    # No curl and no shell in the image: the binary probes its own relay (GET /health).
+    healthcheck:
+      test: ["CMD", "/bin/meshd", "--healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  meshd-data:

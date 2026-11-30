@@ -20,16 +20,16 @@
     "apeiron": {
       "flake": false,
       "locked": {
-        "lastModified": 1794553434,
-        "narHash": "sha256-y/yZcnI+zGw2ZYgiyrLYb8mP/IroD1w9gmjHjuyDbNU=",
+        "lastModified": 1795885482,
+        "narHash": "sha256-BBnf65UuLOJwEEYNfCrip4K+XJTpoQCl63vXGk/0hUY=",
         "ref": "refs/heads/main",
-        "rev": "85b404b8dc89903c5c588a2cd1d10bfa5b9e64bc",
+        "rev": "e8dab3e1db6aa171c1981f75c59e46cfbc0e513a",
         "shallow": true,
         "type": "git",
         "url": "https://github.com/webfold-ai/apeiron"
       },
       "original": {
-        "rev": "85b404b8dc89903c5c588a2cd1d10bfa5b9e64bc",
+        "rev": "e8dab3e1db6aa171c1981f75c59e46cfbc0e513a",
         "shallow": true,
         "type": "git",
         "url": "https://github.com/webfold-ai/apeiron"
@@ -48,24 +48,6 @@
       },
       "original": {
         "rev": "1c3d4a1da565cde409f6f3cb343086aa6853eb9c",
-        "shallow": true,
-        "type": "git",
-        "url": "https://github.com/webfold-ai/apeiron"
-      }
-    },
-    "apeiron-store": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1794031231,
-        "narHash": "sha256-+tTOZJtLYjS+EFp4cD9EDjhw+w9plIB5mqSmT7VG+sA=",
-        "ref": "refs/heads/main",
-        "rev": "d0eda3226193542949306f767d7280404921546f",
-        "shallow": true,
-        "type": "git",
-        "url": "https://github.com/webfold-ai/apeiron"
-      },
-      "original": {
-        "rev": "d0eda3226193542949306f767d7280404921546f",
         "shallow": true,
         "type": "git",
         "url": "https://github.com/webfold-ai/apeiron"
@@ -105,24 +87,6 @@
         "url": "https://github.com/webfold-ai/iotadb"
       }
     },
-    "legacy-hashtrinity": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1794105137,
-        "narHash": "sha256-b3vFlZqzhT0CkN7oMVUx855Vp3UYes3M/YWW4DN2yMQ=",
-        "ref": "refs/heads/main",
-        "rev": "f74bc22288faa08625637ee810977cd0064e11e5",
-        "shallow": true,
-        "type": "git",
-        "url": "https://github.com/Ptyktos/hashtrinity"
-      },
-      "original": {
-        "rev": "f74bc22288faa08625637ee810977cd0064e11e5",
-        "shallow": true,
-        "type": "git",
-        "url": "https://github.com/Ptyktos/hashtrinity"
-      }
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1793865203,
@@ -140,9 +104,7 @@
       "inputs": {
         "apeiron": "apeiron",
         "apeiron-legacy": "apeiron-legacy",
-        "apeiron-store": "apeiron-store",
         "iotadb": "iotadb",
-        "legacy-hashtrinity": "legacy-hashtrinity",
         "saga": "saga",
         "servelet": "servelet",
         "tas-nix": "tas-nix",
@@ -198,13 +160,13 @@
         "rev": "fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb",
         "shallow": true,
         "type": "git",
-        "url": "https://github.com/Ptyktos/servelet"
+        "url": "https://github.com/webfold-ai/servelet"
       },
       "original": {
         "rev": "fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb",
         "shallow": true,
         "type": "git",
-        "url": "https://github.com/Ptyktos/servelet"
+        "url": "https://github.com/webfold-ai/servelet"
       }
     },
     "tas-nix": {
