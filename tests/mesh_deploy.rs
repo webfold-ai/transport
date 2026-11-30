@@ -46,14 +46,14 @@ fn ports_are_the_current_ones_and_never_wildcard() {
     assert!(ports.iter().any(|p| p.contains("127.0.0.1:5353:5353/udp")));
     assert!(ports.iter().any(|p| p.contains("127.0.0.1:5353:5353/tcp")));
     // Every published port names a host address; the LAN one has no default that could be a wildcard.
-    assert!(!COMPOSE.contains("0.0.0.0"), "never a wildcard publish");
-    assert!(!COMPOSE.contains("MESHD_LAN_ADDR:-"), "no default listen address");
+    assert!(!code(COMPOSE).contains("0.0.0.0"), "never a wildcard publish");
+    assert!(!code(COMPOSE).contains("MESHD_LAN_ADDR:-"), "no default listen address");
 }
 
 #[test]
 fn image_has_no_default_tag_and_nothing_secret_is_baked_in() {
     assert!(has(COMPOSE, "image: ${MESHD_IMAGE:?"), "image must be required, by digest");
-    assert!(!COMPOSE.contains(":latest"));
+    assert!(!code(COMPOSE).contains(":latest"));
     // The allowlist is a read-only mount of a file kept on the guest, not part of the image.
     assert!(has(COMPOSE, "./allowed-keys.txt:/etc/meshd/allowed-keys.txt:ro"));
     for l in lines(COMPOSE) {
@@ -65,7 +65,7 @@ fn image_has_no_default_tag_and_nothing_secret_is_baked_in() {
 #[test]
 fn healthcheck_needs_no_curl() {
     assert!(has(COMPOSE, "/bin/meshd\", \"--healthcheck\""));
-    assert!(!COMPOSE.contains("curl") && !COMPOSE.contains("wget"));
+    assert!(!code(COMPOSE).contains("curl") && !code(COMPOSE).contains("wget"));
 }
 
 #[test]
@@ -78,4 +78,9 @@ fn dockerfile_fallback_stays_pinned_and_non_root() {
     assert!(has(DOCKERFILE, "USER nonroot"));
     assert!(has(DOCKERFILE, "\"--healthcheck\""));
     assert!(!has(DOCKERFILE, "ARG GH_TOKEN") && !has(DOCKERFILE, "ENV GH_TOKEN"));
+}
+
+/// The file without comment lines, for "never contains X" checks that comments may legitimately mention.
+fn code(text: &str) -> String {
+    lines(text).join("\n")
 }
