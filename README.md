@@ -1,5 +1,7 @@
 # transport
 
+![transport](assets/social-card.png)
+
 A Rust library of network building blocks: TCP, TLS, DNS, signed peer keys, gossip and edge routing, in small modules you can take one at a time.
 
 ## Status
