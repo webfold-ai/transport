@@ -26,11 +26,7 @@
       flake = false;
     };
     servelet = {
-      url = "git+https://github.com/Ptyktos/servelet?rev=fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb&shallow=1";
-      flake = false;
-    };
-    legacy-hashtrinity = {
-      url = "git+https://github.com/Ptyktos/hashtrinity?rev=f74bc22288faa08625637ee810977cd0064e11e5&shallow=1";
+      url = "git+https://github.com/webfold-ai/servelet?rev=fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb&shallow=1";
       flake = false;
     };
     iotadb = {
@@ -41,12 +37,8 @@
       url = "git+https://github.com/webfold-ai/apeiron?rev=1c3d4a1da565cde409f6f3cb343086aa6853eb9c&shallow=1";
       flake = false;
     };
-    apeiron-store = {
-      url = "git+https://github.com/webfold-ai/apeiron?rev=d0eda3226193542949306f767d7280404921546f&shallow=1";
-      flake = false;
-    };
     apeiron = {
-      url = "git+https://github.com/webfold-ai/apeiron?rev=85b404b8dc89903c5c588a2cd1d10bfa5b9e64bc&shallow=1";
+      url = "git+https://github.com/webfold-ai/apeiron?rev=e8dab3e1db6aa171c1981f75c59e46cfbc0e513a&shallow=1";
       flake = false;
     };
     wirefold = {
@@ -73,12 +65,10 @@
       # Consumer-specific integration runs downstream, not as a dependency here.
       gitInputs = {
         "https://github.com/Tasmanian-Cloud/saga" = inputs.saga;
-        "https://github.com/Ptyktos/servelet" = inputs.servelet;
-        "https://github.com/Ptyktos/hashtrinity" = inputs.legacy-hashtrinity;
+        "https://github.com/webfold-ai/servelet" = inputs.servelet;
         "https://github.com/webfold-ai/iotadb" = inputs.iotadb;
         "https://github.com/webfold-ai/apeiron" = inputs.apeiron;
         "https://github.com/webfold-ai/apeiron#1c3d4a1da565cde409f6f3cb343086aa6853eb9c" = inputs.apeiron-legacy;
-        "https://github.com/webfold-ai/apeiron#d0eda3226193542949306f767d7280404921546f" = inputs.apeiron-store;
         "https://github.com/webfold-ai/wirefold" = inputs.wirefold;
       };
       # The reviewed cargo-deny policy: the shared default plus two recorded exceptions (see deny.toml).
