@@ -46,6 +46,8 @@ pub mod control;
 #[cfg(feature = "native")]
 pub mod ct_monitor;
 pub mod dialkey;
+/// Capability-scoped billing, telemetry, operations and notification planes.
+pub mod service_planes;
 pub mod discovery;
 /// The DNS wire format, native — RFC 1035 messages encoded and decoded here rather than by
 /// `hickory_proto` (`edge_dns`) or `simple-dns` (arriving through the `pkarr` crate). The naming
