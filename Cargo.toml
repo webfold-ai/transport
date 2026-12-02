@@ -58,6 +58,7 @@ serde_json = { version = "1", optional = true }
 # One apeiron for every crate in the graph: `apeiron::map::hashtrinity::Table<K, V>` crosses crate boundaries,
 # so two apeiron SourceIds would be two incompatible types (E0308). This URL at this rev, no branch, no `.git`.
 apeiron = { version = "0.1.0", git = "https://github.com/webfold-ai/apeiron", rev = "e8dab3e1db6aa171c1981f75c59e46cfbc0e513a" }
+secrecy = "0.10"
 rustls-pki-types = "1"
 rustls-native-certs = "0.8"
 bytes = "1"
@@ -181,4 +182,4 @@ opt-level = 1
 # dependency behind it here, so it is not declared (declaring it would enable code that cannot
 # compile). Registering the name keeps `-D warnings` from rejecting the gated blocks.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("bind-overlay"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("bind-overlay"))', 'cfg(mutant_scope_removed)', 'cfg(mutant_wrong_namespace)'] }
