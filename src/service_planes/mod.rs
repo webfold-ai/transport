@@ -663,11 +663,11 @@ mod tests {
         let rendered = format!("{r:?}");
         assert!(
             !rendered.contains("billing-dialkey-secret"),
-            "a dialkey IS the capability: {rendered}"
+            "a dialkey IS the capability; do not log the value even on assertion failure"
         );
         assert!(
             rendered.contains("billing"),
-            "but which planes are on is safe to show: {rendered}"
+            "the enabled plane names must remain visible"
         );
     }
 
