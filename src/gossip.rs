@@ -303,7 +303,7 @@ impl GossipTopic {
     /// gossip is best-effort by construction, and one unreachable peer must not fail the publish
     /// for the reachable ones.
     pub async fn broadcast(&self, data: Bytes) -> Result<(), GossipError> {
-        use super::{Connection, Transport};
+        use super::{connect_pinned, Connection};
 
         let data_vec = data.to_vec();
         let hash = self.bus.broadcast(self.topic, data_vec.clone()).await;
@@ -320,7 +320,8 @@ impl GossipTopic {
         let framed = encode_message(&msg);
         for peer in &self.peers {
             let addr = format!("{}:{}", peer.host, peer.port);
-            let Ok(conn) = endpoint.connect(&addr, GOSSIP_ALPN).await else {
+            let Ok(conn) = connect_pinned(&**endpoint, &addr, GOSSIP_ALPN, &peer.peer_id).await
+            else {
                 continue;
             };
             let Ok((mut send, _recv)) = conn.open_bi().await else {
@@ -457,6 +458,44 @@ mod tests {
             .await
             .expect("peer received within timeout");
         assert_eq!(got.as_deref(), Some(&b"over the wire"[..]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn networked_broadcast_writes_no_frame_to_an_unexpected_identity() {
+        use super::super::{Connection, PeerAddr, Transport};
+        use std::time::Duration;
+
+        let sender = Arc::new(NativeEndpoint::bind("127.0.0.1:0").await.expect("sender"));
+        let wrong = NativeEndpoint::bind("127.0.0.1:0")
+            .await
+            .expect("wrong peer");
+        let right = NativeEndpoint::bind("127.0.0.1:0")
+            .await
+            .expect("right peer");
+        let wrong_addr: std::net::SocketAddr = wrong.local_addr().unwrap().parse().unwrap();
+        let topic = GossipTopic::join_networked(
+            sender,
+            topic_id_for("pinned-fanout"),
+            vec![PeerAddr::new(right.id(), "127.0.0.1", wrong_addr.port())],
+        )
+        .await
+        .unwrap();
+
+        let observe = async {
+            let connection = wrong.accept().await.expect("authenticated connection");
+            let (_send, mut receive) = connection.accept_bi().await.unwrap();
+            let mut frame = [0; 1];
+            assert_eq!(
+                receive.read(&mut frame).await.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        };
+        let (sent, checked) = tokio::join!(
+            topic.broadcast(Bytes::from_static(b"fixture payload")),
+            tokio::time::timeout(Duration::from_secs(5), observe)
+        );
+        sent.unwrap();
+        checked.expect("the target observed a closed connection");
     }
 
     #[tokio::test]

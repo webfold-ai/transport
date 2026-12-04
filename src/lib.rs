@@ -213,6 +213,55 @@ pub trait Transport: Send + Sync {
     fn local_addr(&self) -> io::Result<String>;
 }
 
+/// Failure to connect to a specific authenticated peer.
+#[derive(Debug)]
+pub enum PinnedConnectError {
+    /// The underlying dial or handshake failed.
+    Connect(io::Error),
+    /// The handshake succeeded with an identity other than the supplied peer.
+    WrongPeer,
+}
+
+impl std::fmt::Display for PinnedConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect(error) => std::fmt::Display::fmt(error, f),
+            Self::WrongPeer => f.write_str("connected peer differs from the pinned identity"),
+        }
+    }
+}
+
+impl std::error::Error for PinnedConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Connect(error) => Some(error),
+            Self::WrongPeer => None,
+        }
+    }
+}
+
+/// Connect and check the handshake identity before handing the connection to a
+/// protocol. The address is a locator. The trusted caller supplies the expected
+/// peer and remains responsible for authorizing the operation.
+///
+/// # Errors
+/// Returns a dial/handshake error or an authenticated identity mismatch.
+pub async fn connect_pinned<T: Transport + ?Sized>(
+    endpoint: &T,
+    address: &str,
+    alpn: &[u8],
+    expected_peer: &PeerId,
+) -> Result<T::Connection, PinnedConnectError> {
+    let connection = endpoint
+        .connect(address, alpn)
+        .await
+        .map_err(PinnedConnectError::Connect)?;
+    if connection.peer_id() != *expected_peer {
+        return Err(PinnedConnectError::WrongPeer);
+    }
+    Ok(connection)
+}
+
 /// A serializable peer address — for out-of-band exchange (tickets, QR codes, etc.).
 /// Format: `bedrock-transport://<peer_id_hex>@<host>:<port>`
 #[derive(Clone, Debug, PartialEq)]
