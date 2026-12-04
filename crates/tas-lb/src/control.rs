@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use apeiron::map::hashtrinity::crypto::ct_eq;
 use tokio::sync::{watch, Semaphore};
 use transport::native::NativeEndpoint;
-use transport::{Connection as _, Transport as _};
+use transport::{connect_pinned, Connection as _, PinnedConnectError, Transport as _};
 
 use crate::loglimit::unix_now;
 use crate::metrics::ConfigResult;
@@ -218,13 +218,12 @@ pub async fn push(
     expected_lb: &[u8; 32],
     envelope: &[u8],
 ) -> Result<PushReply, PushError> {
-    let conn = endpoint
-        .connect(lb_addr, ALPN)
+    let conn = connect_pinned(endpoint, lb_addr, ALPN, expected_lb)
         .await
-        .map_err(|e| PushError::Connect(e.to_string()))?;
-    if !ct_eq(&conn.peer_id(), expected_lb) {
-        return Err(PushError::WrongPeer);
-    }
+        .map_err(|error| match error {
+            PinnedConnectError::Connect(error) => PushError::Connect(error.to_string()),
+            PinnedConnectError::WrongPeer => PushError::WrongPeer,
+        })?;
     let (mut send, mut recv) = conn
         .open_bi()
         .await
