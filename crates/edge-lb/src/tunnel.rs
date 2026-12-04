@@ -101,10 +101,18 @@ struct Tunnel {
     splice: Mutex<VecDeque<Pipe>>,
     idle_notify: tokio::sync::Notify,
     splice_notify: tokio::sync::Notify,
+    revoked: tokio::sync::watch::Sender<bool>,
     /// HTTP pipes alive (idle + in flight).
     live: AtomicUsize,
     /// Splice pipes alive (idle + in flight); counts toward [`MAX_PIPES_PER_TUNNEL`].
     live_splice: AtomicUsize,
+}
+
+impl Tunnel {
+    async fn wait_for_revocation(&self) {
+        let mut state = self.revoked.subscribe();
+        let _ = state.wait_for(|revoked| *revoked).await;
+    }
 }
 
 /// What a claim was refused for.
@@ -138,6 +146,7 @@ pub enum PipeKind {
 /// The edge's tunnel registry — one entry per enrolled hostname.
 #[derive(Clone)]
 pub struct TunnelRegistry {
+    // Hold through enrollment changes and their connector-pool updates.
     tunnels: Arc<Mutex<HashMap<String, Arc<Tunnel>>>>,
     state: Arc<EdgeState>,
 }
@@ -199,6 +208,7 @@ impl TunnelRegistry {
                 splice: Mutex::new(VecDeque::new()),
                 idle_notify: tokio::sync::Notify::new(),
                 splice_notify: tokio::sync::Notify::new(),
+                revoked: tokio::sync::watch::Sender::new(false),
                 live: AtomicUsize::new(0),
                 live_splice: AtomicUsize::new(0),
             }),
@@ -239,7 +249,11 @@ impl TunnelRegistry {
             recv,
             conn: conn.clone(),
         };
-        let Some(tunnel) = self.tunnel(hostname) else {
+        let tunnels = self
+            .tunnels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tunnel) = tunnels.get(hostname) else {
             pipe.close();
             return Err(ClaimError::UnknownHostname);
         };
@@ -256,7 +270,7 @@ impl TunnelRegistry {
         match kind {
             PipeKind::Http => {
                 tunnel.live.fetch_add(1, Ordering::AcqRel);
-                self.mark_online(&tunnel, conn);
+                self.mark_online(tunnel, conn);
                 tunnel
                     .idle
                     .lock()
@@ -275,6 +289,7 @@ impl TunnelRegistry {
             }
         }
         info!(hostname = %tunnel.hostname, ?kind, "tunnel pipe attached");
+        drop(tunnels);
         Ok(())
     }
 
@@ -302,10 +317,11 @@ impl TunnelRegistry {
                 tunnel.live.fetch_sub(1, Ordering::AcqRel);
             }
         }
-        let still_alive = self
+        let tunnels = self
             .tunnels
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let still_alive = tunnels
             .values()
             .any(|t| t.peer == tunnel.peer && t.live.load(Ordering::Acquire) > 0);
         if !still_alive {
@@ -315,6 +331,7 @@ impl TunnelRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .evict(tunnel.peer);
         }
+        drop(tunnels);
     }
 
     async fn acquire(&self, tunnel: &Tunnel, kind: PipeKind) -> Result<Pipe, String> {
@@ -339,14 +356,16 @@ impl TunnelRegistry {
                 notified.await;
             }
         };
-        tokio::time::timeout(ACQUIRE_TIMEOUT, wait)
-            .await
-            .map_err(|_| match kind {
+        tokio::select! {
+            biased;
+            () = tunnel.wait_for_revocation() => Err("tunnel revoked".to_string()),
+            result = tokio::time::timeout(ACQUIRE_TIMEOUT, wait) => result.map_err(|_| match kind {
                 PipeKind::Http => {
                     "every connector pipe is busy or the connector is offline".to_string()
                 }
                 PipeKind::Splice => "no spare connector pipe for a new flow".to_string(),
-            })
+            }),
+        }
     }
 
     /// Relay one request over an idle pipe. `head_only` (a `HEAD` request) means the response
@@ -365,32 +384,37 @@ impl TunnelRegistry {
             .acquire(&tunnel, PipeKind::Http)
             .await
             .map_err(RelayError::Unavailable)?;
-        let outcome = tokio::time::timeout(
-            RELAY_TIMEOUT,
-            relay_on(&mut *pipe.send, &mut *pipe.recv, message, head_only),
-        )
-        .await;
-        match outcome {
-            Ok(Ok(resp)) => {
-                tunnel
+        let outcome = tokio::select! {
+            biased;
+            () = tunnel.wait_for_revocation() => None,
+            result = tokio::time::timeout(
+                RELAY_TIMEOUT,
+                relay_on(&mut *pipe.send, &mut *pipe.recv, message, head_only),
+            ) => Some(result),
+        };
+        let error = match outcome {
+            Some(Ok(Ok(resp))) => {
+                let mut idle = tunnel
                     .idle
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push_back(pipe);
-                tunnel.idle_notify.notify_one();
-                Ok(resp)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Revoke marks the enrollment before draining this queue. A completed
+                // exchange on that enrollment may no longer return its pipe or response.
+                let revoked = *tunnel.revoked.borrow();
+                if !revoked {
+                    idle.push_back(pipe);
+                    tunnel.idle_notify.notify_one();
+                    return Ok(resp);
+                }
+                RelayError::NoTunnel
             }
-            Ok(Err(e)) => {
-                self.pipe_lost(&tunnel, PipeKind::Http);
-                pipe.close();
-                Err(RelayError::Failed(e))
-            }
-            Err(_) => {
-                self.pipe_lost(&tunnel, PipeKind::Http);
-                pipe.close();
-                Err(RelayError::Failed("tunnel relay timed out".to_string()))
-            }
-        }
+            Some(Ok(Err(e))) => RelayError::Failed(e),
+            Some(Err(_)) => RelayError::Failed("tunnel relay timed out".to_string()),
+            None => RelayError::NoTunnel,
+        };
+        self.pipe_lost(&tunnel, PipeKind::Http);
+        pipe.close();
+        Err(error)
     }
 
     /// Take an idle splice pipe for one raw flow. The caller owns it until it calls
@@ -411,12 +435,15 @@ impl TunnelRegistry {
 
     /// Revoke a hostname's tunnel, closing every pipe.
     pub fn revoke(&self, hostname: &str) -> bool {
-        let removed = self
+        let mut tunnels = self
             .tunnels
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(hostname);
-        let Some(tunnel) = removed else { return false };
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tunnel) = tunnels.remove(hostname) else {
+            return false;
+        };
+        // Publish cancellation to waiters and already-checked-out flows before draining.
+        tunnel.revoked.send_replace(true);
         let drained: Vec<Pipe> = {
             let mut idle = tunnel
                 .idle
@@ -431,10 +458,7 @@ impl TunnelRegistry {
         for p in drained {
             p.close();
         }
-        let shared = self
-            .tunnels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let shared = tunnels
             .values()
             .any(|t| t.peer == tunnel.peer && t.live.load(Ordering::Acquire) > 0);
         if !shared {
@@ -444,6 +468,7 @@ impl TunnelRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .evict(tunnel.peer);
         }
+        drop(tunnels);
         info!(%hostname, "tunnel revoked");
         true
     }
@@ -504,10 +529,24 @@ impl SplicePipe {
     where
         C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     {
+        tokio::select! {
+            biased;
+            () = self.tunnel.wait_for_revocation() => Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "tunnel revoked",
+            )),
+            result = Self::copy(&mut self.pipe, client, prefix) => result,
+        }
+    }
+
+    async fn copy<C>(pipe: &mut Pipe, client: C, prefix: &[u8]) -> std::io::Result<(u64, u64)>
+    where
+        C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        write_chunked(&mut *self.pipe.send, prefix).await?;
+        write_chunked(&mut *pipe.send, prefix).await?;
         let (mut cr, mut cw) = tokio::io::split(client);
-        let (send, recv) = (&mut self.pipe.send, &mut self.pipe.recv);
+        let (send, recv) = (&mut pipe.send, &mut pipe.recv);
 
         let up = async {
             let mut total = prefix.len() as u64;
@@ -1209,6 +1248,94 @@ mod tests {
             "revocation takes the connector offline immediately"
         );
         assert!(!reg.revoke("app.acme.example"));
+    }
+
+    #[tokio::test]
+    async fn revocation_stops_checked_out_http_and_splice_pipes() {
+        use tokio::io::AsyncReadExt as _;
+
+        let state = EdgeState::ephemeral();
+        let reg = TunnelRegistry::new(state.clone());
+        let hostname = "app.example";
+        let peer = [1; 32];
+        reg.register(hostname, 443, None, peer).unwrap();
+
+        let (http_send, http_recv, _http_reply, mut http_request) = pipes();
+        let http = fake(peer);
+        reg.attach(hostname, PipeKind::Http, http.clone(), http_send, http_recv)
+            .unwrap();
+        let relay = {
+            let reg = reg.clone();
+            tokio::spawn(async move { reg.relay(hostname, b"GET / HTTP/1.1\r\n\r\n", false).await })
+        };
+
+        let (splice_send, splice_recv, _origin_reply, mut origin_request) = pipes();
+        let splice = fake(peer);
+        reg.attach(
+            hostname,
+            PipeKind::Splice,
+            splice.clone(),
+            splice_send,
+            splice_recv,
+        )
+        .unwrap();
+        let mut pipe = reg.take_splice(hostname).await.unwrap();
+        let (client, mut visitor) = tokio::io::duplex(FRAME);
+        let flow = {
+            let reg = reg.clone();
+            tokio::spawn(async move {
+                let result = pipe.run(client, b"prefix").await;
+                reg.finish_splice(pipe);
+                result
+            })
+        };
+
+        let mut frame = [0; FRAME];
+        let deadline = Duration::from_secs(1);
+        let n = tokio::time::timeout(deadline, http_request.read(&mut frame))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&frame[..n], b"GET / HTTP/1.1\r\n\r\n");
+        let n = tokio::time::timeout(deadline, origin_request.read(&mut frame))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&frame[..n], b"prefix");
+
+        assert!(reg.revoke(hostname));
+        // A replacement can accept the same peer without adopting the old flows.
+        reg.register(hostname, 443, None, peer).unwrap();
+        let (send, recv, _reply, _request) = pipes();
+        reg.attach(hostname, PipeKind::Http, fake(peer), send, recv)
+            .unwrap();
+
+        let outcome = tokio::time::timeout(deadline, relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, Err(RelayError::NoTunnel)));
+        let outcome = tokio::time::timeout(deadline, flow).await.unwrap().unwrap();
+        assert_eq!(
+            outcome.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(
+            tokio::time::timeout(deadline, visitor.read(&mut frame))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        tokio::time::timeout(deadline, async {
+            while !(http.closed.load(Ordering::Acquire) && splice.closed.load(Ordering::Acquire)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(reg.is_online(hostname));
+        assert!(state.pool.lock().unwrap().is_online(peer));
     }
 
     #[tokio::test]
