@@ -440,7 +440,7 @@ impl RequestBuilder {
     /// already set (multi-value headers append, `HeaderMap::append` semantics).
     pub fn headers(mut self, headers: &HeaderMap) -> Self {
         for (name, value) in headers.iter() {
-            self.headers.append(name, value.as_bytes().to_vec());
+            self.headers.append(name, value.clone());
         }
         self
     }
@@ -459,6 +459,8 @@ impl RequestBuilder {
     /// the boundary in one step, matching reqwest's `RequestBuilder::multipart`.
     pub fn multipart(mut self, form: Form) -> Self {
         let (content_type, body) = form.encode();
+        let content_type = HeaderValue::from_bytes(content_type)
+            .expect("a multipart content type is a legal header value");
         self.headers.insert(header::CONTENT_TYPE, content_type);
         self.body = Some(body);
         self
@@ -487,7 +489,7 @@ impl RequestBuilder {
         let policy = self.retry_override.or(client.inner.retry);
         let gzip = self.gzip_override.unwrap_or(client.inner.gzip);
         if gzip && !headers.contains_key(header::ACCEPT_ENCODING) {
-            headers.insert(header::ACCEPT_ENCODING, "gzip");
+            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
         }
         async move {
             let attempts = policy.map(|r| r.max_attempts).unwrap_or(1);
@@ -554,6 +556,8 @@ async fn send_with_redirects(
                     .unwrap()
                     .header_for(domain, uri.path(), is_secure)
             {
+                let cookie_header = HeaderValue::from_bytes(cookie_header)
+                    .expect("a cookie jar serializes to a legal header value");
                 headers.insert(header::COOKIE, cookie_header);
             }
         }

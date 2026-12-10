@@ -16,6 +16,7 @@
 //! | `EDGE_LB_TUNNEL_BIND` | — | no — the overlay tunnel listener (`overlay-agent`s dial in here; RFC 0008 §8) |
 //! | `EDGE_LB_CONTROL_SECRET` | — | no — guards the `/control/*` surface (tunnel enrollment + releases); unset ⇒ the control surface is disabled |
 //! | `EDGE_LB_RELEASE_JOURNAL` | — | no — path of the durable release journal (JSONL, fsynced per flip). Set ⇒ promotes/rollbacks survive a restart; the edge **refuses to start** if the journal does not replay. Unset ⇒ flips are in-memory only (warned at boot) |
+//! | `EDGE_LB_TRUSTED_PROXIES` | — | no — comma-separated `ip`/`ip/prefix` of proxies whose `X-Forwarded-For` is believed and extended (empty = trust nobody; the client's value is always dropped and the header rebuilt from the peer) |
 //! | `EDGE_LB_ADMISSION_FILE` | — | no — JSON `admission::AdmissionOverlay` applied at boot and rewritten when `PUT /control/admission` tightens the rules; the edge refuses to start if it does not parse. The baseline admission rules (CGI argument injection, traversal, the `PHP2Shell` upload-progress field, ...) are always on and cannot be disabled by this file |
 //!
 //! Example routes for the notification surface (RFC 0009 §11):
@@ -32,7 +33,8 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use edge_lb::edge_state::{EdgeState, Journal};
 use edge_lb::hosting::{self, HostingConfig};
-use edge_lb::{router, BackendSpec, EdgeLb};
+use edge_lb::proxy::TrustedProxies;
+use edge_lb::{router, BackendSpec, EdgeLb, EdgeOptions};
 use tracing::{info, warn};
 
 const DEFAULT_BIND: &str = "0.0.0.0:8080";
@@ -120,7 +122,20 @@ async fn main() -> anyhow::Result<()> {
     let state = EdgeState::new(registry_secret.as_bytes(), proof, journal);
     state.replay(replay).await;
 
-    let edge = EdgeLb::build_with_state(routes, state.clone()).await;
+    // Who may set X-Forwarded-For themselves. Empty (the default) trusts nobody: the edge
+    // writes the header from the socket peer and drops whatever the client sent.
+    let trusted_proxies = match env("EDGE_LB_TRUSTED_PROXIES") {
+        Some(spec) => TrustedProxies::parse(&spec)
+            .map_err(|e| anyhow::anyhow!("EDGE_LB_TRUSTED_PROXIES: {e}"))?,
+        None => TrustedProxies::default(),
+    };
+    if trusted_proxies.is_empty() {
+        info!(
+            "EDGE_LB_TRUSTED_PROXIES unset - X-Forwarded-For is written from the peer address only"
+        );
+    }
+    let edge =
+        EdgeLb::build_with_options(routes, state.clone(), EdgeOptions { trusted_proxies }).await;
 
     // ── request admission: the baseline is always on; the file can only tighten it ─────────
     if let Some(path) = env("EDGE_LB_ADMISSION_FILE") {
