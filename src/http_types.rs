@@ -23,6 +23,13 @@ pub enum Error {
     Parse(String),
     Overlay(String),
     Youki(String),
+    /// A response (or one of its framing pieces) exceeded a configured limit before it could
+    /// be buffered. `what` names the piece ("body", "line", "header count") and `limit` is the
+    /// value it crossed, so a caller can tell a hostile peer from a tight cap.
+    LimitExceeded {
+        what: &'static str,
+        limit: usize,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -35,6 +42,9 @@ impl std::fmt::Display for Error {
             Error::Parse(s) => write!(f, "parse: {s}"),
             Error::Overlay(s) => write!(f, "overlay: {s}"),
             Error::Youki(s) => write!(f, "youki: {s}"),
+            Error::LimitExceeded { what, limit } => {
+                write!(f, "HTTP response {what} exceeds the {limit} limit")
+            }
         }
     }
 }

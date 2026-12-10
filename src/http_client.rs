@@ -304,6 +304,9 @@ struct ClientInner {
     max_redirects: usize,
     retry: Option<RetryPolicy>,
     gzip: bool,
+    /// Ceiling on a response body this client buffers (see
+    /// [`ClientBuilder::max_response_bytes`]).
+    max_response_bytes: usize,
 }
 
 impl Default for ClientInner {
@@ -317,6 +320,7 @@ impl Default for ClientInner {
             // `identity` stays the default: a caller that never opts in sees byte-for-byte the
             // same wire behavior as before gzip support existed.
             gzip: false,
+            max_response_bytes: crate::wire::DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 }
@@ -498,7 +502,7 @@ impl RequestBuilder {
                     Ok(mut resp) => {
                         tracing::Span::current().record("status", resp.status().as_u16());
                         if gzip {
-                            decode_gzip_body(&mut resp)?;
+                            decode_gzip_body(&mut resp, client.inner.max_response_bytes)?;
                         }
                         return Ok(resp);
                     }
@@ -526,8 +530,15 @@ impl RequestBuilder {
         let uri = self.uri?;
         let (stream, connect_time) =
             connect_timed(&uri, &self.client.inner.resolve_overrides).await?;
-        let mut resp =
-            send_request_streaming(stream, self.method, &uri, self.headers, self.body).await?;
+        let mut resp = send_request_streaming(
+            stream,
+            self.method,
+            &uri,
+            self.headers,
+            self.body,
+            self.client.inner.max_response_bytes,
+        )
+        .await?;
         resp.timing.connect = connect_time;
         resp.timing.reused_connection = connect_time.is_none();
         Ok(resp)
@@ -561,8 +572,15 @@ async fn send_with_redirects(
         let (stream, mut connect_time) =
             connect_timed(&uri, &client.inner.resolve_overrides).await?;
         let was_pooled = connect_time.is_none();
-        let mut result =
-            send_request(stream, method.clone(), &uri, headers.clone(), body.clone()).await;
+        let mut result = send_request(
+            stream,
+            method.clone(),
+            &uri,
+            headers.clone(),
+            body.clone(),
+            client.inner.max_response_bytes,
+        )
+        .await;
         if was_pooled && result.is_err() {
             // A pooled connection's first write/read failing is expected, not exceptional —
             // see `connect`'s own doc for the three real ways this happens. Retry exactly once
@@ -572,7 +590,15 @@ async fn send_with_redirects(
             let started = std::time::Instant::now();
             let fresh = connect_fresh(&uri, &client.inner.resolve_overrides).await?;
             connect_time = Some(started.elapsed());
-            result = send_request(fresh, method.clone(), &uri, headers.clone(), body.clone()).await;
+            result = send_request(
+                fresh,
+                method.clone(),
+                &uri,
+                headers.clone(),
+                body.clone(),
+                client.inner.max_response_bytes,
+            )
+            .await;
         }
         let mut resp = result?;
         resp.timing.connect = connect_time;
@@ -620,7 +646,11 @@ async fn send_with_redirects(
 /// as-is afterward (`HeaderMap` has no removal API, and the alternative — adding one just for
 /// this — is more surface than a cosmetic mismatch between header and already-decoded body
 /// warrants); `Response::bytes`/`text` return the decoded bytes either way.
-fn decode_gzip_body(resp: &mut Response) -> Result<()> {
+///
+/// `max` bounds the DECOMPRESSED bytes, not the compressed ones the read path already capped: a
+/// small gzip bomb must not expand past the client's response cap. The decoder is read through
+/// `take(max + 1)` so it stops one byte past the limit instead of expanding fully first.
+fn decode_gzip_body(resp: &mut Response, max: usize) -> Result<()> {
     let is_gzip = resp
         .headers()
         .get(header::CONTENT_ENCODING)
@@ -631,10 +661,18 @@ fn decode_gzip_body(resp: &mut Response) -> Result<()> {
         return Ok(());
     }
     use std::io::Read;
+    let limit = max as u64;
     let mut decoded = Vec::new();
-    flate2::read::GzDecoder::new(&resp.body[..])
+    let read = flate2::read::GzDecoder::new(&resp.body[..])
+        .take(limit.saturating_add(1))
         .read_to_end(&mut decoded)
         .map_err(Error::Io)?;
+    if read as u64 > limit {
+        return Err(Error::LimitExceeded {
+            what: "body",
+            limit: max,
+        });
+    }
     resp.body = decoded;
     Ok(())
 }
@@ -755,6 +793,17 @@ impl ClientBuilder {
     /// Off by default — identity stays what a caller who never opts in sees.
     pub fn gzip(mut self, enabled: bool) -> Self {
         self.0.gzip = enabled;
+        self
+    }
+
+    /// Cap the response body this client will buffer, in bytes (default
+    /// [`crate::wire::DEFAULT_MAX_RESPONSE_BYTES`], 64 MiB). A response that declares or delivers
+    /// more is refused with [`crate::http_types::Error::LimitExceeded`] as soon as it crosses the
+    /// cap, so a hostile or broken upstream cannot exhaust the client's memory. Raise it for
+    /// objects larger than 64 MiB; the streaming path never buffers the whole body, but applies
+    /// the same cap to one chunk's declared size.
+    pub fn max_response_bytes(mut self, n: usize) -> Self {
+        self.0.max_response_bytes = n;
         self
     }
 
@@ -894,6 +943,53 @@ mod gzip_tests {
             Some("gzip"),
         );
         assert_eq!(resp.bytes().await, plain);
+    }
+
+    /// Regression (transport#38 G1): the cap bounds the DECOMPRESSED bytes, not just the
+    /// compressed ones. A ~1 KiB gzip bomb expands to 1 MiB; with a 4096-byte cap it must be
+    /// refused, not buffered whole.
+    #[tokio::test]
+    async fn a_gzip_bomb_is_refused_at_the_response_cap() {
+        static BOMB: [u8; 1024 * 1024] = [0u8; 1024 * 1024];
+        let addr = spawn_server(&BOMB, true);
+
+        let client = Client::builder()
+            .gzip(true)
+            .max_response_bytes(4096)
+            .build();
+        let err = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect_err("a bomb over the cap is refused");
+        assert!(
+            matches!(
+                err,
+                Error::LimitExceeded {
+                    what: "body",
+                    limit: 4096
+                }
+            ),
+            "expected a typed limit error, got {err:?}"
+        );
+    }
+
+    /// The bound is a ceiling: a body decompressing to exactly the cap reads in full.
+    #[tokio::test]
+    async fn a_gzip_body_at_the_cap_reads_fully() {
+        static AT_CAP: [u8; 4096] = [b'k'; 4096];
+        let addr = spawn_server(&AT_CAP, true);
+
+        let client = Client::builder()
+            .gzip(true)
+            .max_response_bytes(4096)
+            .build();
+        let resp = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect("at the cap is allowed");
+        assert_eq!(resp.bytes().await.len(), 4096);
     }
 
     /// A non-compressed response must pass through byte-for-byte unchanged, whether or not the

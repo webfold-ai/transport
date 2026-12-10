@@ -140,6 +140,10 @@ pub fn encode_message(msg: &GossipMessage) -> Vec<u8> {
 }
 
 /// Decode a gossip message from a byte buffer.
+///
+/// The length prefix is the peer's number: it is converted with `try_into` and added with
+/// `checked_add`, so a crafted `len` (`u64::MAX`, or one that wraps `104 + len`) is a clean
+/// `None`, never an overflow or an inverted slice range.
 pub fn decode_message(buf: &[u8]) -> Option<GossipMessage> {
     if buf.len() < 104 {
         return None;
@@ -149,15 +153,16 @@ pub fn decode_message(buf: &[u8]) -> Option<GossipMessage> {
     let origin: [u8; 32] = buf[64..96].try_into().ok()?;
     let mut len_bytes = [0u8; 8];
     len_bytes.copy_from_slice(&buf[96..104]);
-    let len = u64::from_le_bytes(len_bytes) as usize;
-    if buf.len() < 104 + len {
+    let len: usize = u64::from_le_bytes(len_bytes).try_into().ok()?;
+    let end = 104usize.checked_add(len)?;
+    if end > buf.len() {
         return None;
     }
     Some(GossipMessage {
         topic,
         hash,
         origin,
-        data: buf[104..104 + len].to_vec(),
+        data: buf[104..end].to_vec(),
     })
 }
 
@@ -411,6 +416,32 @@ mod tests {
     fn malformed_messages_are_rejected() {
         assert!(decode_message(b"too short").is_none());
         assert!(decode_message(&[0u8; 50]).is_none());
+    }
+
+    /// Regression (Orca item 343 lane D): the length prefix is the peer's number and was used
+    /// unchecked. `u64::MAX` overflowed `104 + len`; a length that wraps the sum inverted the
+    /// slice range. Both panicked the decoder; both are now a clean `None`.
+    #[test]
+    fn a_crafted_length_is_rejected_without_panicking() {
+        for len in [u64::MAX, u64::MAX - 103, u64::MAX - 50] {
+            let mut buf = vec![0u8; 104];
+            buf[96..104].copy_from_slice(&len.to_le_bytes());
+            assert!(decode_message(&buf).is_none(), "len {len} must be rejected");
+        }
+        // The ordinary truncated case: a length one past what the buffer holds.
+        let mut buf = vec![0u8; 104];
+        buf[96..104].copy_from_slice(&1u64.to_le_bytes());
+        assert!(decode_message(&buf).is_none());
+
+        // The decoder holds no state: a valid message still decodes after the rejects.
+        let msg = GossipMessage {
+            topic: topic_id_for("after"),
+            hash: blake3(b"after"),
+            origin: [7u8; 32],
+            data: b"still works".to_vec(),
+        };
+        let decoded = decode_message(&encode_message(&msg)).expect("valid message decodes");
+        assert_eq!(decoded.data, msg.data);
     }
 
     #[tokio::test]
