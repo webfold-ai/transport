@@ -12,6 +12,21 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+/// Default ceiling on a buffered HTTP response body (64 MiB): large enough for the documents and
+/// media a fetch adapter handles, small enough that one hostile peer cannot exhaust the client's
+/// memory. Override it per client with
+/// [`crate::http_client::ClientBuilder::max_response_bytes`].
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Longest status/header/chunk-size line the client buffers.
+const MAX_HEAD_LINE_BYTES: usize = 64 * 1024;
+/// Most header lines accepted in one response head.
+const MAX_HEADER_COUNT: usize = 128;
+
+/// A response piece crossed a limit - the typed error every bounded read returns.
+fn limit(what: &'static str, limit: usize) -> Error {
+    Error::LimitExceeded { what, limit }
+}
+
 // -- Wire ----------------------------------------------------------------
 
 pub(crate) enum Stream {
@@ -46,13 +61,6 @@ impl Stream {
         Ok(())
     }
 
-    async fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-        match self {
-            Stream::Plain(s) => s.read_to_end(buf).await,
-            Stream::Tls(s) => s.read_to_end(buf).await,
-        }
-    }
-
     fn into_reader(self) -> StreamReader {
         StreamReader {
             inner: self,
@@ -71,11 +79,16 @@ struct StreamReader {
 }
 
 impl StreamReader {
-    async fn read_line(&mut self) -> io::Result<&[u8]> {
+    /// One LF-terminated line, buffering at most `max` bytes for it. A peer that never sends
+    /// the terminator is cut off at `max` instead of growing this buffer without bound.
+    async fn read_line(&mut self, max: usize) -> Result<&[u8]> {
         self.line.clear();
         loop {
             if let Some(i) = self.buf[self.pos..].iter().position(|b| *b == b'\n') {
                 let end = self.pos + i + 1;
+                if self.line.len() + (end - self.pos) > max {
+                    return Err(limit("line", max));
+                }
                 self.line.extend_from_slice(&self.buf[self.pos..end]);
                 self.pos = end;
                 if self.pos == self.buf.len() {
@@ -93,6 +106,9 @@ impl StreamReader {
                 self.buf.clear();
                 self.pos = 0;
             }
+            if self.line.len() > max {
+                return Err(limit("line", max));
+            }
 
             let mut chunk = [0u8; 8192];
             let n = self.inner.read(&mut chunk).await?;
@@ -103,7 +119,12 @@ impl StreamReader {
         }
     }
 
-    async fn read_exact(&mut self, len: usize) -> io::Result<Vec<u8>> {
+    /// Exactly `len` bytes, refused before anything is allocated when `len` is over `max` - a
+    /// declared length is the peer's number, never a reason to reserve that much memory.
+    async fn read_exact(&mut self, len: usize, max: usize) -> Result<Vec<u8>> {
+        if len > max {
+            return Err(limit("body", max));
+        }
         let mut buf = vec![0u8; len];
         let mut copied = 0;
         let buffered = (self.buf.len() - self.pos).min(len);
@@ -122,15 +143,30 @@ impl StreamReader {
         Ok(buf)
     }
 
-    async fn read_to_end(&mut self, out: &mut Vec<u8>) -> io::Result<usize> {
+    /// Append the rest of the stream to `out`, stopping with an error as soon as `out` would
+    /// hold more than `max` bytes - so an endless peer costs `max`, not memory.
+    async fn read_to_end(&mut self, out: &mut Vec<u8>, max: usize) -> Result<usize> {
         let before = out.len();
-        if self.pos < self.buf.len() {
-            out.extend_from_slice(&self.buf[self.pos..]);
-            self.buf.clear();
-            self.pos = 0;
+        loop {
+            if self.pos < self.buf.len() {
+                let buffered = self.buf.len() - self.pos;
+                if out.len().saturating_add(buffered) > max {
+                    return Err(limit("body", max));
+                }
+                out.extend_from_slice(&self.buf[self.pos..]);
+                self.buf.clear();
+                self.pos = 0;
+            }
+            let mut chunk = [0u8; 8192];
+            let n = self.inner.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok(out.len() - before);
+            }
+            if out.len().saturating_add(n) > max {
+                return Err(limit("body", max));
+            }
+            out.extend_from_slice(&chunk[..n]);
         }
-        self.inner.read_to_end(out).await?;
-        Ok(out.len() - before)
     }
 
     /// Read UP TO `max` bytes — whatever's already buffered first, else one read from the
@@ -441,17 +477,22 @@ struct ResponseHead {
 }
 
 async fn read_response_head(reader: &mut StreamReader) -> Result<ResponseHead> {
-    let raw = reader.read_line().await?;
+    let raw = reader.read_line(MAX_HEAD_LINE_BYTES).await?;
     let line = str::from_utf8(raw).map_err(|e| Error::Parse(e.to_string()))?;
     let (version, status) = parse_status_line(line)?;
 
     let mut headers = HeaderMap::new();
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut header_count = 0usize;
     loop {
-        let raw = reader.read_line().await?;
+        let raw = reader.read_line(MAX_HEAD_LINE_BYTES).await?;
         if raw.is_empty() || raw == b"\r\n" || raw == b"\n" {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return Err(limit("header count", MAX_HEADER_COUNT));
         }
         let line = str::from_utf8(raw).map_err(|e| Error::Parse(e.to_string()))?;
         if let Some((n, v)) = line.split_once(':') {
@@ -486,6 +527,7 @@ pub(crate) async fn send_request(
     uri: &Uri,
     headers: HeaderMap,
     body: Option<Vec<u8>>,
+    max_response_bytes: usize,
 ) -> Result<Response> {
     let started = Instant::now();
     write_request(&mut stream, &method, uri, &headers, &body).await?;
@@ -509,17 +551,17 @@ pub(crate) async fn send_request(
     {
         (Vec::new(), true)
     } else if head.chunked {
-        (read_chunked(&mut reader).await?, true)
+        (read_chunked(&mut reader, max_response_bytes).await?, true)
     } else if let Some(len) = head.content_length {
         let b = if len > 0 {
-            reader.read_exact(len).await?
+            reader.read_exact(len, max_response_bytes).await?
         } else {
             Vec::new()
         };
         (b, true)
     } else {
         let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).await?;
+        reader.read_to_end(&mut buf, max_response_bytes).await?;
         (buf, false)
     };
     let total = started.elapsed();
@@ -588,6 +630,9 @@ pub struct StreamingResponse {
     url: Uri,
     reader: StreamReader,
     framing: BodyFraming,
+    /// Ceiling on one chunk's declared size (the client's configured response cap): the
+    /// streaming path never buffers the whole body, but one wire chunk is allocated whole.
+    max_chunk_bytes: usize,
     pub(crate) timing: Timing,
 }
 
@@ -645,7 +690,7 @@ impl StreamingResponse {
                 Ok(Some(buf))
             }
             BodyFraming::Chunked => {
-                let raw = self.reader.read_line().await?;
+                let raw = self.reader.read_line(MAX_HEAD_LINE_BYTES).await?;
                 let line = str::from_utf8(raw).map_err(|e| Error::Parse(e.to_string()))?;
                 let size = usize::from_str_radix(line.trim_end_matches("\r\n"), 16)
                     .map_err(|e| Error::Parse(format!("bad chunk size: {e}")))?;
@@ -653,8 +698,9 @@ impl StreamingResponse {
                     self.framing = BodyFraming::None;
                     return Ok(None);
                 }
-                let data = self.reader.read_exact(size).await?;
-                self.reader.read_line().await?; // trailing CRLF after the chunk data
+                let max = self.max_chunk_bytes;
+                let data = self.reader.read_exact(size, max).await?;
+                self.reader.read_line(MAX_HEAD_LINE_BYTES).await?; // trailing CRLF after the chunk data
                 Ok(Some(data))
             }
             BodyFraming::UntilEof => {
@@ -688,6 +734,7 @@ pub(crate) async fn send_request_streaming(
     uri: &Uri,
     headers: HeaderMap,
     body: Option<Vec<u8>>,
+    max_response_bytes: usize,
 ) -> Result<StreamingResponse> {
     let started = Instant::now();
     write_request(&mut stream, &method, uri, &headers, &body).await?;
@@ -716,6 +763,7 @@ pub(crate) async fn send_request_streaming(
         url: uri.clone(),
         reader,
         framing,
+        max_chunk_bytes: max_response_bytes,
         timing: Timing {
             connect: None,
             head: Some(head_elapsed),
@@ -754,19 +802,23 @@ fn parse_status_line(line: &str) -> Result<(Version, StatusCode)> {
     Ok((version, StatusCode::from_u16(code)?))
 }
 
-async fn read_chunked(reader: &mut StreamReader) -> Result<Vec<u8>> {
+async fn read_chunked(reader: &mut StreamReader, max_body: usize) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     loop {
-        let raw = reader.read_line().await?;
+        let raw = reader.read_line(MAX_HEAD_LINE_BYTES).await?;
         let line = str::from_utf8(raw).map_err(|e| Error::Parse(e.to_string()))?;
         let chunk_size = usize::from_str_radix(line.trim_end_matches("\r\n"), 16)
             .map_err(|e| Error::Parse(format!("bad chunk size: {e}")))?;
         if chunk_size == 0 {
             break;
         }
-        let chunk = reader.read_exact(chunk_size).await?;
+        let running = body.len().saturating_add(chunk_size);
+        if running > max_body {
+            return Err(limit("body", max_body));
+        }
+        let chunk = reader.read_exact(chunk_size, max_body).await?;
         body.extend_from_slice(&chunk);
-        reader.read_line().await?;
+        reader.read_line(MAX_HEAD_LINE_BYTES).await?;
     }
     Ok(body)
 }
@@ -835,6 +887,7 @@ mod wire_head_tests {
             &uri,
             headers,
             None,
+            crate::wire::DEFAULT_MAX_RESPONSE_BYTES,
         )
         .await
         .expect("send");
@@ -990,6 +1043,150 @@ mod user_agent_tests {
         assert_eq!(
             effective_user_agent(&map).as_deref(),
             Some(super::DEFAULT_USER_AGENT)
+        );
+    }
+}
+
+#[cfg(test)]
+mod response_limit_tests {
+    //! Response reads are bounded (Orca item 343 lane D): a peer that declares or delivers
+    //! more than the client's cap gets a typed error instead of as much memory as it asks for.
+    //!
+    //! Real loopback sockets, not a mock reader: the defect lived in how the bytes off the
+    //! wire were sized, so the regression has to be the actual read path.
+
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// One-shot loopback server on an ephemeral port: accepts one connection, reads the
+    /// request, writes `raw`, then closes.
+    async fn respond_once(raw: Vec<u8>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket.write_all(&raw).await;
+            let _ = socket.shutdown().await;
+        });
+        addr
+    }
+
+    async fn get_with_cap(addr: std::net::SocketAddr, cap: usize) -> Result<Response> {
+        let uri: Uri = format!("http://{addr}/x").parse().expect("uri");
+        let stream = Stream::Plain(TcpStream::connect(addr).await.expect("connect"));
+        send_request(stream, Method::GET, &uri, HeaderMap::new(), None, cap).await
+    }
+
+    /// The declared length is the peer's number: over the cap it is refused before any
+    /// buffer that size is reserved.
+    #[tokio::test]
+    async fn a_declared_body_over_the_cap_is_refused() {
+        let body = vec![b'x'; 4096];
+        let mut raw =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        raw.extend_from_slice(&body);
+        let addr = respond_once(raw).await;
+        let err = get_with_cap(addr, 1024).await.expect_err("over the cap");
+        assert!(
+            matches!(
+                err,
+                Error::LimitExceeded {
+                    what: "body",
+                    limit: 1024
+                }
+            ),
+            "expected a typed limit error, got {err:?}"
+        );
+    }
+
+    /// A body exactly at the cap still reads in full - the bound is a ceiling, not a haircut.
+    #[tokio::test]
+    async fn a_body_at_the_cap_reads_fully() {
+        let body = vec![b'y'; 1024];
+        let mut raw =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        raw.extend_from_slice(&body);
+        let addr = respond_once(raw).await;
+        let resp = get_with_cap(addr, 1024)
+            .await
+            .expect("at the cap is allowed");
+        assert_eq!(resp.bytes().await.len(), 1024);
+    }
+
+    /// Chunked framing is capped on the running total, not per chunk: two chunks under the cap
+    /// individually still stop at the cap together.
+    #[tokio::test]
+    async fn a_chunked_body_over_the_cap_is_refused() {
+        let chunk = vec![b'z'; 800];
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..2 {
+            raw.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            raw.extend_from_slice(&chunk);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        let addr = respond_once(raw).await;
+        let err = get_with_cap(addr, 1024).await.expect_err("over the cap");
+        assert!(
+            matches!(err, Error::LimitExceeded { what: "body", .. }),
+            "expected a typed limit error, got {err:?}"
+        );
+    }
+
+    /// A header line with no terminator is cut at the cap instead of growing the buffer.
+    #[tokio::test]
+    async fn an_endless_header_line_is_refused() {
+        let mut raw = b"HTTP/1.1 200 OK\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'a', MAX_HEAD_LINE_BYTES + 1));
+        let addr = respond_once(raw).await;
+        let err = get_with_cap(addr, 1024)
+            .await
+            .expect_err("over the line cap");
+        assert!(
+            matches!(err, Error::LimitExceeded { what: "line", .. }),
+            "expected a typed limit error, got {err:?}"
+        );
+    }
+
+    /// Too many header lines are refused, not accepted until the peer stops.
+    #[tokio::test]
+    async fn too_many_headers_are_refused() {
+        let mut raw = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for i in 0..=MAX_HEADER_COUNT {
+            raw.extend_from_slice(format!("x-{i}: v\r\n").as_bytes());
+        }
+        raw.extend_from_slice(b"\r\n");
+        let addr = respond_once(raw).await;
+        let err = get_with_cap(addr, 1024)
+            .await
+            .expect_err("over the header cap");
+        assert!(
+            matches!(
+                err,
+                Error::LimitExceeded {
+                    what: "header count",
+                    ..
+                }
+            ),
+            "expected a typed limit error, got {err:?}"
+        );
+    }
+
+    /// A close-delimited body is capped while reading, not after it is all in memory.
+    #[tokio::test]
+    async fn an_endless_close_delimited_body_is_refused() {
+        let mut raw = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'q', 2048));
+        let addr = respond_once(raw).await;
+        let err = get_with_cap(addr, 1024).await.expect_err("over the cap");
+        assert!(
+            matches!(err, Error::LimitExceeded { what: "body", .. }),
+            "expected a typed limit error, got {err:?}"
         );
     }
 }
