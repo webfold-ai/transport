@@ -253,8 +253,9 @@ const STREAM_RESET: u32 = 1 << 30;
 /// Most concurrent streams a peer may open on one connection. A frame for a new stream past
 /// it is refused (and answered with a reset), never buffered.
 const MAX_CONCURRENT_STREAMS: usize = 128;
-/// Per-stream receive buffer, in frames and in bytes. A stream past either cap is reset rather
-/// than letting one stream grow without bound.
+/// Per-stream receive buffer, in frames and in bytes. A stream past either cap backpressures
+/// the connection's reader (lossless and bounded) rather than letting one stream grow without
+/// bound.
 const MAX_STREAM_BUFFERED_FRAMES: usize = 1024;
 const MAX_STREAM_BUFFERED_BYTES: usize = 1 << 20;
 
@@ -544,8 +545,8 @@ struct NativeShared {
     next_local_id: AtomicU32,
     /// The next peer id that may be opened. Each side opens ids in order (0 mod 4 for the
     /// dialer, 1 mod 4 for the accepter); a frame for a lower id belongs to a stream that was
-    /// already reclaimed, so it is discarded, and a frame for a higher id is refused. This keeps
-    /// the map bounded without remembering every closed id.
+    /// already reclaimed or refused for the cap, so it is discarded, and a frame for a higher id
+    /// is refused. This keeps the map bounded without remembering every closed id.
     peer_next: AtomicU32,
     /// Live stream entries in each direction. The cap is per direction and counts only live
     /// streams, so a peer cycling through streams can never lock the other side out.
@@ -611,6 +612,14 @@ impl NativeShared {
                         self.peer_live.fetch_add(1, Ordering::SeqCst);
                         (Some(inbox), true, false)
                     } else {
+                        // An in-order id refused for the cap is consumed, not left pending: the
+                        // peer allocates densely and never retries a refused id, so keeping
+                        // `peer_next` here would refuse every later id as an out-of-order jump
+                        // forever. A skipped id is simply unused (the refusal is local); the peer
+                        // still gets the RESET below so its stream fails instead of hanging.
+                        if peer_parity && id == next {
+                            self.peer_next.store(id.wrapping_add(4), Ordering::SeqCst);
+                        }
                         (None, false, true)
                     }
                 }
@@ -1491,6 +1500,142 @@ mod tests {
             .await
             .expect("server side must finish")
             .unwrap();
+    }
+
+    /// Poll an atomic condition until it holds: the reader task routes frames asynchronously.
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("condition never held");
+    }
+
+    /// The application closed both directions of one stream: the map entry is reclaimed.
+    async fn reclaim(shared: &NativeShared, id: u32) {
+        let inbox = shared
+            .streams
+            .lock()
+            .await
+            .get(&id)
+            .cloned()
+            .expect("the stream is live");
+        inbox.mark_fin();
+        inbox.mark_send_finished();
+        shared.maybe_reclaim(id).await;
+    }
+
+    /// Open one client/server connection pair, with the server's frame reader started.
+    async fn connected_pair() -> (NativeConnection, NativeConnection) {
+        let server = NativeEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = NativeEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let (server_conn, client_conn) =
+            tokio::join!(async { Transport::accept(&server).await.unwrap() }, async {
+                Transport::connect(&client, &addr, b"t").await.unwrap()
+            },);
+        server_conn.shared.ensure_reader_started();
+        (server_conn, client_conn)
+    }
+
+    /// A cap refusal must consume the refused id: the peer allocates densely, so leaving
+    /// `peer_next` on it makes every later id a jump-refusal - a permanent wedge after one cap
+    /// event. (Round-2 review, fix forward.)
+    #[tokio::test]
+    async fn a_refused_stream_id_does_not_wedge_the_peer_sequence() {
+        let (server_conn, client_conn) = connected_pair().await;
+        let shared = &server_conn.shared;
+        // Fill the peer direction to its cap with client-opened ids (0 mod 4).
+        for i in 0..MAX_CONCURRENT_STREAMS as u32 {
+            client_conn
+                .shared
+                .send_raw_frame(i * 4, b"x")
+                .await
+                .unwrap();
+        }
+        wait_until(|| shared.peer_live.load(Ordering::SeqCst) == MAX_CONCURRENT_STREAMS).await;
+        // The 129th is refused for the cap ...
+        client_conn.shared.send_raw_frame(512, b"y").await.unwrap();
+        wait_until(|| shared.counters.rejected_frames.load(Ordering::Relaxed) == 1).await;
+        // ... and it is skipped, so the peer's next id is not an out-of-order jump.
+        assert_eq!(
+            shared.peer_next.load(Ordering::SeqCst),
+            516,
+            "a cap refusal must advance the expected peer id"
+        );
+        // Room again: the peer's next id is accepted.
+        reclaim(shared, 0).await;
+        assert_eq!(shared.peer_live.load(Ordering::SeqCst), 127);
+        client_conn.shared.send_raw_frame(516, b"z").await.unwrap();
+        wait_until(|| shared.peer_live.load(Ordering::SeqCst) == MAX_CONCURRENT_STREAMS).await;
+        assert!(shared.streams.lock().await.contains_key(&516));
+    }
+
+    /// Repeated refusals each advance the expected id; they never pile up into a wedge.
+    #[tokio::test]
+    async fn repeated_cap_refusals_do_not_accumulate() {
+        let (server_conn, client_conn) = connected_pair().await;
+        let shared = &server_conn.shared;
+        for i in 0..MAX_CONCURRENT_STREAMS as u32 {
+            client_conn
+                .shared
+                .send_raw_frame(i * 4, b"x")
+                .await
+                .unwrap();
+        }
+        wait_until(|| shared.peer_live.load(Ordering::SeqCst) == MAX_CONCURRENT_STREAMS).await;
+        for id in [512u32, 516, 520, 524] {
+            client_conn.shared.send_raw_frame(id, b"x").await.unwrap();
+        }
+        wait_until(|| shared.counters.rejected_frames.load(Ordering::Relaxed) == 4).await;
+        assert_eq!(shared.peer_next.load(Ordering::SeqCst), 528);
+        reclaim(shared, 0).await;
+        client_conn.shared.send_raw_frame(528, b"z").await.unwrap();
+        wait_until(|| shared.peer_live.load(Ordering::SeqCst) == MAX_CONCURRENT_STREAMS).await;
+        assert!(shared.streams.lock().await.contains_key(&528));
+    }
+
+    /// A dense allocator that overshoots the cap is refused, not wedged: the extras are skipped,
+    /// the live count stays bounded, and the connection keeps accepting as streams close.
+    #[tokio::test]
+    async fn dense_allocation_past_the_cap_stays_usable() {
+        const TOTAL: u32 = 136;
+        const EXTRA: u32 = TOTAL - MAX_CONCURRENT_STREAMS as u32;
+        let (server_conn, client_conn) = connected_pair().await;
+        let shared = &server_conn.shared;
+        for i in 0..TOTAL {
+            client_conn
+                .shared
+                .send_raw_frame(i * 4, b"x")
+                .await
+                .unwrap();
+        }
+        wait_until(|| shared.counters.rejected_frames.load(Ordering::Relaxed) == EXTRA as u64)
+            .await;
+        assert_eq!(
+            shared.peer_live.load(Ordering::SeqCst),
+            MAX_CONCURRENT_STREAMS
+        );
+        assert_eq!(shared.peer_next.load(Ordering::SeqCst), TOTAL * 4);
+        // Close the extra many streams: the peer's next ids are accepted again.
+        for id in 0..EXTRA {
+            reclaim(shared, id * 4).await;
+        }
+        assert_eq!(
+            shared.peer_live.load(Ordering::SeqCst),
+            MAX_CONCURRENT_STREAMS - EXTRA as usize
+        );
+        for i in TOTAL..TOTAL + EXTRA {
+            client_conn
+                .shared
+                .send_raw_frame(i * 4, b"y")
+                .await
+                .unwrap();
+        }
+        wait_until(|| shared.peer_live.load(Ordering::SeqCst) == MAX_CONCURRENT_STREAMS).await;
+        assert!(shared.peer_live.load(Ordering::SeqCst) <= MAX_CONCURRENT_STREAMS);
     }
 
     /// Documented treatment of a frame for an id the sender may not open: it is refused and
