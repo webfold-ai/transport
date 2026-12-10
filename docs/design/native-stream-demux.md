@@ -80,8 +80,26 @@ state:
 * **anything else** (wrong parity, an out-of-order jump, over the cap): dropped, counted
   (`rejected_frames`), and answered with a RESET so the peer's stream fails instead of hanging.
   Opens must therefore be in order; that is the documented contract, and both ends of this
-  implementation follow it.
+  implementation follow it. An in-order id refused for the cap is also *consumed* - see below.
 * A RESET for an id with no state is ignored (nothing to reset) rather than creating state.
+
+### A cap refusal consumes the id: skip and continue
+
+When the in-order id (`id == peer_next`) arrives while that direction is at its cap, it is
+refused as above AND `peer_next` advances past it. The id is never used: no state is created,
+and any later frame for it is stale. This is required because both ends allocate ids densely
+and never retry a refused id - leaving `peer_next` on it makes the peer's next id (`+4`) an
+out-of-order jump, refused forever even after streams are reclaimed: a permanent wedge after
+one cap event. The RESET is still sent for the refused id, so the peer's stream fails at once
+instead of hanging. Skipped ids are simply unused; there is no retransmit semantics because the
+refusal is local (the frames were never admitted).
+
+Rejected: accepting any `id >= peer_next` under the cap and setting `peer_next = id + 4`. It
+would also unwedge the peer, but it drops the in-order contract that lets the receiver keep one
+number per direction instead of remembering every closed id: a peer could open arbitrary ids,
+and a stale frame for a reclaimed id becomes indistinguishable from a fresh jump. Also
+rejected: advancing without sending the RESET - the peer's refused stream would wait forever
+for an answer it never gets.
 
 ### Reclamation and the cap
 
@@ -163,6 +181,13 @@ Behavioural, over real loopback connections:
   `close()` (round 1 review G2).
 * `streams_are_reclaimed_and_the_cap_counts_live_streams` - 200 sequential streams on one
   connection, with the live maps bounded at the end (round 1 review G3).
+* `a_refused_stream_id_does_not_wedge_the_peer_sequence` - a cap refusal advances `peer_next`,
+  and the peer's next id is accepted once room frees (round 2, fix forward).
+* `repeated_cap_refusals_do_not_accumulate` - four refusals in a row each advance the expected
+  id; the fifth id is accepted after one stream closes.
+* `dense_allocation_past_the_cap_stays_usable` - 136 ids against a 128 cap: the eight extras
+  are refused and skipped, the live count stays at the cap, and the connection accepts the
+  peer's next eight ids after eight streams close.
 
 `gossip::tests::networked_broadcast_writes_no_frame_to_an_unexpected_identity` was updated: with
 a real `accept_bi`, a peer that opens no stream and closes gives `Err(UnexpectedEof)` from
