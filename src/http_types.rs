@@ -286,9 +286,70 @@ impl std::fmt::Display for HeaderName {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeaderValue(Vec<u8>);
 
+/// Why a [`HeaderValue`] was refused: the first byte that may not appear in an HTTP field
+/// value, and its offset.
+///
+/// RFC 9110 §5.5 defines `field-value` over `field-vchar` (`VCHAR` / `obs-text`), SP and HTAB.
+/// So every byte is allowed EXCEPT the C0 controls other than HTAB (`0x00-0x08`, `0x0A-0x1F`)
+/// and DEL (`0x7F`) - CR and LF among them, which is the header-injection case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidHeaderValue {
+    byte: u8,
+    index: usize,
+}
+
+impl InvalidHeaderValue {
+    /// The offending byte.
+    pub fn byte(&self) -> u8 {
+        self.byte
+    }
+
+    /// Its offset in the value.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+}
+
+impl std::fmt::Display for InvalidHeaderValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "invalid header value: byte 0x{:02x} at offset {} is not allowed in an HTTP field value",
+            self.byte, self.index
+        )
+    }
+}
+
+impl std::error::Error for InvalidHeaderValue {}
+
+impl From<InvalidHeaderValue> for Error {
+    fn from(e: InvalidHeaderValue) -> Self {
+        Error::Parse(e.to_string())
+    }
+}
+
+/// RFC 9110 §5.5: `field-vchar` (`VCHAR` 0x21-0x7E, `obs-text` 0x80-0xFF), SP and HTAB.
+fn is_field_value_byte(byte: u8) -> bool {
+    byte == b'\t' || (0x20..=0x7E).contains(&byte) || byte >= 0x80
+}
+
 impl HeaderValue {
+    /// A value known at compile time. Panics on an invalid value - it is a programming error,
+    /// caught by any test that exercises the line; use [`TryFrom`] for anything untrusted.
     pub fn from_static(s: &'static str) -> Self {
-        HeaderValue(s.as_bytes().to_vec())
+        HeaderValue::from_bytes(s.as_bytes()).expect("invalid static header value")
+    }
+
+    /// The one validating constructor: every byte must be a field-value byte (see
+    /// [`InvalidHeaderValue`]).
+    pub fn from_bytes(value: impl Into<Vec<u8>>) -> std::result::Result<Self, InvalidHeaderValue> {
+        let value = value.into();
+        for (index, &byte) in value.iter().enumerate() {
+            if !is_field_value_byte(byte) {
+                return Err(InvalidHeaderValue { byte, index });
+            }
+        }
+        Ok(HeaderValue(value))
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -300,33 +361,51 @@ impl HeaderValue {
     }
 }
 
-impl From<&str> for HeaderValue {
-    fn from(value: &str) -> Self {
-        HeaderValue(value.as_bytes().to_vec())
+impl TryFrom<&str> for HeaderValue {
+    type Error = InvalidHeaderValue;
+
+    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
+        HeaderValue::from_bytes(value.as_bytes())
     }
 }
 
-impl From<String> for HeaderValue {
-    fn from(value: String) -> Self {
-        HeaderValue(value.into_bytes())
+impl TryFrom<String> for HeaderValue {
+    type Error = InvalidHeaderValue;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        HeaderValue::from_bytes(value.into_bytes())
     }
 }
 
-impl From<Vec<u8>> for HeaderValue {
-    fn from(value: Vec<u8>) -> Self {
-        HeaderValue(value)
+impl TryFrom<Vec<u8>> for HeaderValue {
+    type Error = InvalidHeaderValue;
+
+    fn try_from(value: Vec<u8>) -> std::result::Result<Self, Self::Error> {
+        HeaderValue::from_bytes(value)
+    }
+}
+
+impl From<&HeaderValue> for HeaderValue {
+    fn from(value: &HeaderValue) -> Self {
+        value.clone()
+    }
+}
+
+impl From<usize> for HeaderValue {
+    fn from(value: usize) -> Self {
+        HeaderValue(value.to_string().into_bytes())
     }
 }
 
 impl From<u32> for HeaderValue {
     fn from(value: u32) -> Self {
-        HeaderValue::from(value.to_string())
+        HeaderValue(value.to_string().into_bytes())
     }
 }
 
 impl From<i64> for HeaderValue {
     fn from(value: i64) -> Self {
-        HeaderValue::from(value.to_string())
+        HeaderValue(value.to_string().into_bytes())
     }
 }
 
@@ -334,7 +413,7 @@ impl FromStr for HeaderValue {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self> {
-        Ok(HeaderValue::from(s))
+        Ok(HeaderValue::try_from(s)?)
     }
 }
 

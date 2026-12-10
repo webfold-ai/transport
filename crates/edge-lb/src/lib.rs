@@ -30,7 +30,7 @@ use std::time::Duration;
 use servelet_core::{Request, Response, StatusCode};
 use servelet_router::Router;
 
-use crate::proxy::{forward, Session, Upstream};
+use crate::proxy::{forward, Session, TrustedProxies, Upstream};
 use tracing::{info, warn};
 
 pub mod acme;
@@ -143,6 +143,8 @@ impl BackendSpec {
 
 /// The edge load balancer — one instance, `EDGE_LB_ROUTES`-configured.
 pub struct EdgeLb {
+    /// Boot-time options (today: which peers may set `X-Forwarded-For` themselves).
+    options: EdgeOptions,
     /// hostname → live upstream set (round-robin picked).
     backends: Mutex<HashMap<String, Vec<Upstream>>>,
     /// The route specs — kept so the dialkey refresh loop can re-resolve.
@@ -168,6 +170,14 @@ pub struct EdgeLb {
     pub admission_file: std::sync::OnceLock<std::path::PathBuf>,
 }
 
+/// Boot-time options for [`EdgeLb`], [`Default`] when the operator sets nothing.
+#[derive(Clone, Debug, Default)]
+pub struct EdgeOptions {
+    /// Peers inside these networks may set `X-Forwarded-For` themselves, and the edge appends
+    /// to their chain instead of replacing it. Empty means trust nobody (`EDGE_LB_TRUSTED_PROXIES`).
+    pub trusted_proxies: TrustedProxies,
+}
+
 impl EdgeLb {
     /// Build from parsed routes; spawns the dialkey refresh loop (every
     /// [`DIALKEY_REFRESH`], each `dialkey://` backend is re-resolved and
@@ -182,12 +192,22 @@ impl EdgeLb {
         routes: Vec<(String, BackendSpec)>,
         state: Arc<EdgeState>,
     ) -> Arc<Self> {
+        Self::build_with_options(routes, state, EdgeOptions::default()).await
+    }
+
+    /// As [`Self::build_with_state`], with explicit boot-time options.
+    pub async fn build_with_options(
+        routes: Vec<(String, BackendSpec)>,
+        state: Arc<EdgeState>,
+        options: EdgeOptions,
+    ) -> Arc<Self> {
         let mut backends = HashMap::new();
         for (host, spec) in &routes {
             let resolved = spec.resolve().await;
             backends.insert(host.clone(), resolved);
         }
         let lb = Arc::new(Self {
+            options,
             backends: Mutex::new(backends),
             specs: Mutex::new(routes),
             cursor: AtomicUsize::new(0),
@@ -316,20 +336,24 @@ fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
-/// Headers the edge sets itself; a client-supplied copy is dropped so a visitor cannot forge
-/// the provenance a tenant's app may trust.
-fn is_edge_owned(name: &str) -> bool {
+/// Headers that state who the client is or how the connection was made: the edge rewrites
+/// them from the socket, so a client-supplied copy is never forwarded.
+fn is_forwarding_owned(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "host"
-            | "forwarded"
+        "forwarded"
             | "x-forwarded-for"
             | "x-forwarded-host"
             | "x-forwarded-proto"
             | "x-forwarded-port"
             | "x-real-ip"
-            | "expect"
     )
+}
+
+/// Headers the edge sets itself; a client-supplied copy is dropped so a visitor cannot forge
+/// the provenance a tenant's app may trust.
+fn is_edge_owned(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "host" | "expect") || is_forwarding_owned(name)
 }
 
 fn is_token(s: &str) -> bool {
@@ -542,7 +566,8 @@ impl EdgeLb {
             return session.into_response();
         }
         match self.upstream_peer(&session) {
-            Ok(upstream) => match forward(&session, &upstream).await {
+            Ok(upstream) => match forward(&session, &upstream, &self.options.trusted_proxies).await
+            {
                 Ok(resp) => resp,
                 Err(e) => {
                     warn!(upstream = %upstream.host, error = %e, "upstream forward failed");

@@ -838,7 +838,7 @@ mod wire_head_tests {
 
     use crate::http_types::header::USER_AGENT;
     use crate::http_types::Uri;
-    use crate::http_types::{HeaderMap, Method};
+    use crate::http_types::{HeaderMap, HeaderValue, Method};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -899,7 +899,7 @@ mod wire_head_tests {
     #[tokio::test]
     async fn a_caller_agent_is_the_only_agent_on_the_wire() {
         let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, "webfold/0.1 (+https://example.test)");
+        headers.insert(USER_AGENT, HeaderValue::from_static("webfold/0.1 (+https://example.test)"));
         let raw = head_over_loopback(headers).await;
         let lines = user_agent_lines(&raw);
         assert_eq!(
@@ -923,8 +923,8 @@ mod wire_head_tests {
     #[tokio::test]
     async fn the_request_never_carries_two_agents() {
         let mut headers = HeaderMap::new();
-        headers.insert("accept", "*/*");
-        headers.insert(USER_AGENT, "webfold/0.1");
+        headers.insert("accept", HeaderValue::from_static("*/*"));
+        headers.insert(USER_AGENT, HeaderValue::from_static("webfold/0.1"));
         let raw = head_over_loopback(headers).await;
         assert!(
             user_agent_lines(&raw).len() <= 1,
@@ -938,7 +938,7 @@ mod wire_head_tests {
     #[tokio::test]
     async fn caller_headers_are_still_sent_alongside_the_agent() {
         let mut headers = HeaderMap::new();
-        headers.insert("x-webfold-test", "present");
+        headers.insert("x-webfold-test", HeaderValue::from_static("present"));
         let raw = head_over_loopback(headers).await;
         let text = String::from_utf8_lossy(&raw);
         assert!(text.contains("x-webfold-test: present"), "{text}");
@@ -950,10 +950,10 @@ mod wire_head_tests {
     #[tokio::test]
     async fn the_head_arrives_in_one_read() {
         let mut headers = HeaderMap::new();
-        headers.insert("accept", "*/*");
-        headers.insert("x-first", "1");
-        headers.insert("x-second", "2");
-        headers.insert("x-third", "3");
+        headers.insert("accept", HeaderValue::from_static("*/*"));
+        headers.insert("x-first", HeaderValue::from_static("1"));
+        headers.insert("x-second", HeaderValue::from_static("2"));
+        headers.insert("x-third", HeaderValue::from_static("3"));
         let raw = head_over_loopback(headers).await;
         let text = String::from_utf8_lossy(&raw);
         assert!(text.starts_with("GET /x HTTP/1.1\r\n"), "{text}");
@@ -982,11 +982,11 @@ mod user_agent_tests {
 
     use super::effective_user_agent;
     use crate::http_types::header::USER_AGENT;
-    use crate::http_types::HeaderMap;
+    use crate::http_types::{HeaderMap, HeaderValue};
 
     fn with_agent(value: &str) -> HeaderMap {
         let mut map = HeaderMap::new();
-        map.insert(USER_AGENT, value);
+        map.insert(USER_AGENT, HeaderValue::try_from(value).expect("test header"));
         map
     }
 
@@ -1013,11 +1013,11 @@ mod user_agent_tests {
     #[test]
     fn the_caller_agent_wins_whatever_the_header_spelling() {
         let mut map = HeaderMap::new();
-        map.insert("User-Agent", "spelled-camel");
+        map.insert("User-Agent", HeaderValue::from_static("spelled-camel"));
         assert_eq!(effective_user_agent(&map).as_deref(), Some("spelled-camel"));
 
         let mut map = HeaderMap::new();
-        map.insert("USER-AGENT", "spelled-upper");
+        map.insert("USER-AGENT", HeaderValue::from_static("spelled-upper"));
         assert_eq!(effective_user_agent(&map).as_deref(), Some("spelled-upper"));
     }
 
@@ -1039,7 +1039,7 @@ mod user_agent_tests {
     #[test]
     fn other_headers_are_not_mistaken_for_the_agent() {
         let mut map = HeaderMap::new();
-        map.insert("accept", "text/html");
+        map.insert("accept", HeaderValue::from_static("text/html"));
         assert_eq!(
             effective_user_agent(&map).as_deref(),
             Some(super::DEFAULT_USER_AGENT)
