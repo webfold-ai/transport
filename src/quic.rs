@@ -532,6 +532,125 @@ const LOSS_REDUCTION_FACTOR: f64 = 0.5;
 /// Poll interval while a sender is blocked waiting for congestion-window room to free up.
 const WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
+/// Replay window width in packet numbers (RFC 6479's bitmap algorithm). 1024 = 2^10: far more
+/// reordering/loss than one path produces (RFC 9002 uses a packet threshold of 3), one 128-byte
+/// bitmap, trivial shift cost. See `docs/design/quic-replay-window.md`.
+const REPLAY_WINDOW_PACKETS: u64 = 1024;
+const REPLAY_WINDOW_WORDS: usize = (REPLAY_WINDOW_PACKETS / 64) as usize;
+
+/// Incoming-queue depth in packets. 64 x the maximum UDP payload (65,507 B) is ~4 MiB per
+/// connection worst case; the reader stops reading the socket past it (backpressure), it never
+/// drops. See `docs/design/quic-replay-window.md`.
+const INCOMING_QUEUE_PACKETS: usize = 64;
+
+/// Sliding replay window over the packet-number space (RFC 6479's bitmap algorithm): keeps the
+/// largest packet number accepted plus a bitmap of the 1024 below it. A packet number is
+/// accepted once and only once; duplicates and numbers that fell off the window are rejected
+/// before any frame is processed or acknowledged.
+struct ReplayWindow {
+    largest: Option<u64>,
+    bitmap: [u64; REPLAY_WINDOW_WORDS],
+}
+
+/// What the replay window decided about one packet number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayVerdict {
+    Accepted,
+    /// The bit for this packet number is already set: it was delivered before.
+    Replayed,
+    /// More than `REPLAY_WINDOW_PACKETS - 1` behind the largest seen; the bit fell off.
+    TooOld,
+}
+
+impl ReplayWindow {
+    fn new() -> Self {
+        ReplayWindow {
+            largest: None,
+            bitmap: [0u64; REPLAY_WINDOW_WORDS],
+        }
+    }
+
+    fn check(&mut self, pn: u64) -> ReplayVerdict {
+        match self.largest {
+            None => {
+                self.largest = Some(pn);
+                self.bitmap[0] = 1;
+                ReplayVerdict::Accepted
+            }
+            Some(largest) if pn > largest => {
+                self.shift(pn - largest);
+                self.largest = Some(pn);
+                self.bitmap[0] |= 1;
+                ReplayVerdict::Accepted
+            }
+            Some(largest) => {
+                let delta = largest - pn;
+                if delta >= REPLAY_WINDOW_PACKETS {
+                    return ReplayVerdict::TooOld;
+                }
+                let word = (delta / 64) as usize;
+                let bit = 1u64 << (delta % 64);
+                if self.bitmap[word] & bit != 0 {
+                    return ReplayVerdict::Replayed;
+                }
+                self.bitmap[word] |= bit;
+                ReplayVerdict::Accepted
+            }
+        }
+    }
+
+    /// Move the window forward by `shift` packet numbers, dropping the bits that fall off.
+    fn shift(&mut self, shift: u64) {
+        if shift >= REPLAY_WINDOW_PACKETS {
+            self.bitmap = [0u64; REPLAY_WINDOW_WORDS];
+            return;
+        }
+        let word_shift = (shift / 64) as usize;
+        let bit_shift = (shift % 64) as u32;
+        if word_shift > 0 {
+            for i in (0..REPLAY_WINDOW_WORDS).rev() {
+                self.bitmap[i] = if i >= word_shift {
+                    self.bitmap[i - word_shift]
+                } else {
+                    0
+                };
+            }
+        }
+        if bit_shift > 0 {
+            for i in (1..REPLAY_WINDOW_WORDS).rev() {
+                self.bitmap[i] =
+                    (self.bitmap[i] << bit_shift) | (self.bitmap[i - 1] >> (64 - bit_shift));
+            }
+            self.bitmap[0] <<= bit_shift;
+        }
+    }
+}
+
+/// Counters a `QuicConnection` exposes for observability; nothing here affects behaviour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuicStats {
+    /// Packets that passed the replay window and were processed.
+    pub packets_accepted: u64,
+    /// Authenticated packets refused because their packet number was already delivered.
+    pub packets_replayed: u64,
+    /// Authenticated packets refused because their packet number fell off the window.
+    pub packets_too_old: u64,
+    /// Times the reader had to wait for the application to drain the incoming queue.
+    pub incoming_queue_blocks: u64,
+    /// Largest incoming-queue depth observed (packets).
+    pub incoming_queue_high_water: u64,
+}
+
+/// Mutable counters behind the connection's shared state.
+#[derive(Default)]
+struct StatsCounters {
+    accepted: AtomicU64,
+    replayed: AtomicU64,
+    too_old: AtomicU64,
+    queue_blocks: AtomicU64,
+    queue_high_water: AtomicU64,
+}
+
 /// RTT estimation (RFC 6298 / RFC 9002 §5.3, Jacobson/Karels) + NewReno-shaped congestion
 /// window (RFC 9002 §7). One instance per connection, guarding both the adaptive retransmission
 /// timer and how much unacked data is allowed in flight.
@@ -707,8 +826,12 @@ struct ConnShared {
     congestion: Mutex<CongestionState>,
     state: Mutex<ConnState>,
     closed: AtomicBool,
-    incoming: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
-    incoming_tx: mpsc::UnboundedSender<Vec<u8>>,
+    incoming: Mutex<mpsc::Receiver<Vec<u8>>>,
+    incoming_tx: mpsc::Sender<Vec<u8>>,
+    /// Packet numbers already accepted (duplicate / too-old refusal). Behind its own lock so the
+    /// reader checks it before touching any frame state.
+    replay: Mutex<ReplayWindow>,
+    stats: StatsCounters,
 }
 
 impl ConnShared {
@@ -766,13 +889,25 @@ async fn reader_task(shared: Arc<ConnShared>) {
         else {
             continue;
         };
-        let mut saw_data = false;
+        // Replay window at the accept boundary: a datagram that authenticates may still be one
+        // we already delivered (the AEAD nonce is the cleartext packet number). Refused packets
+        // are not acknowledged - nothing was handed to the application.
+        match shared.replay.lock().await.check(pn) {
+            ReplayVerdict::Accepted => {}
+            ReplayVerdict::Replayed => {
+                shared.stats.replayed.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            ReplayVerdict::TooOld => {
+                shared.stats.too_old.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+        }
+        shared.stats.accepted.fetch_add(1, Ordering::Relaxed);
+        let mut stream_data: Vec<Vec<u8>> = Vec::new();
         for frame in frames {
             match frame {
-                Frame::Stream { data, .. } => {
-                    saw_data = true;
-                    let _ = shared.incoming_tx.send(data);
-                }
+                Frame::Stream { data, .. } => stream_data.push(data),
                 Frame::Ack { largest_acked, .. } => {
                     if let Some(entry) = shared.sent_packets.lock().await.remove(&largest_acked) {
                         let rtt_sample = entry.sent_at.elapsed();
@@ -789,15 +924,53 @@ async fn reader_task(shared: Arc<ConnShared>) {
                 _ => {}
             }
         }
-        if saw_data {
+        if !stream_data.is_empty() {
             // Simplified ACK policy: acknowledge the received packet number directly, one ACK
-            // per data-carrying packet — not real QUIC's coalesced/cumulative ack_ranges.
+            // per data-carrying packet — not real QUIC's coalesced/cumulative ack_ranges. Sent
+            // BEFORE the payload is queued: once acknowledged, the peer must not retransmit a
+            // packet we already hold in memory, even while the queue is full.
             let ack = Frame::Ack {
                 largest_acked: pn,
                 ack_delay: 0,
                 ack_ranges: vec![],
             };
             let _ = shared.send_frames(&[ack]).await;
+            for data in stream_data {
+                // Bounded queue with backpressure: when the application is slow, stop reading
+                // the socket instead of growing memory. Nothing is dropped - the packet was
+                // acknowledged only because we have its data here.
+                let mut counted_block = false;
+                loop {
+                    if shared.closed.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match tokio::time::timeout(
+                        Duration::from_millis(250),
+                        shared.incoming_tx.reserve(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(permit)) => {
+                            permit.send(data);
+                            let depth =
+                                (INCOMING_QUEUE_PACKETS - shared.incoming_tx.capacity()) as u64;
+                            shared
+                                .stats
+                                .queue_high_water
+                                .fetch_max(depth, Ordering::Relaxed);
+                            break;
+                        }
+                        Ok(Err(_)) => return, // the application dropped the connection
+                        Err(_) => {
+                            if !counted_block {
+                                counted_block = true;
+                                shared.stats.queue_blocks.fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -851,7 +1024,7 @@ impl QuicConnection {
     ) -> Self {
         let send_iv = iv_from_key(&send_key);
         let recv_iv = iv_from_key(&recv_key);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(INCOMING_QUEUE_PACKETS);
         let shared = Arc::new(ConnShared {
             socket,
             remote_addr,
@@ -867,6 +1040,8 @@ impl QuicConnection {
             closed: AtomicBool::new(false),
             incoming: Mutex::new(rx),
             incoming_tx: tx,
+            replay: Mutex::new(ReplayWindow::new()),
+            stats: StatsCounters::default(),
         });
         tokio::spawn(reader_task(shared.clone()));
         tokio::spawn(retransmit_task(shared.clone()));
@@ -875,6 +1050,21 @@ impl QuicConnection {
 
     pub async fn state(&self) -> ConnState {
         *self.shared.state.lock().await
+    }
+
+    /// A snapshot of this connection's replay-window and incoming-queue counters.
+    pub async fn stats(&self) -> QuicStats {
+        QuicStats {
+            packets_accepted: self.shared.stats.accepted.load(Ordering::Relaxed),
+            packets_replayed: self.shared.stats.replayed.load(Ordering::Relaxed),
+            packets_too_old: self.shared.stats.too_old.load(Ordering::Relaxed),
+            incoming_queue_blocks: self.shared.stats.queue_blocks.load(Ordering::Relaxed),
+            incoming_queue_high_water: self
+                .shared
+                .stats
+                .queue_high_water
+                .load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -1338,6 +1528,46 @@ mod tests {
         let sealed = seal_packet(&key, &iv, 0, header, payload);
         assert!(open_packet(&wrong_key, &iv, 0, header, &sealed).is_none());
     }
+
+    #[test]
+    fn replay_window_accepts_in_order_and_mild_reorder() {
+        let mut w = ReplayWindow::new();
+        assert_eq!(w.check(10), ReplayVerdict::Accepted);
+        assert_eq!(w.check(11), ReplayVerdict::Accepted);
+        assert_eq!(w.check(13), ReplayVerdict::Accepted);
+        assert_eq!(w.check(12), ReplayVerdict::Accepted); // mild reorder
+        assert_eq!(w.check(14), ReplayVerdict::Accepted);
+    }
+
+    #[test]
+    fn replay_window_rejects_duplicates() {
+        let mut w = ReplayWindow::new();
+        assert_eq!(w.check(10), ReplayVerdict::Accepted);
+        assert_eq!(w.check(10), ReplayVerdict::Replayed);
+        assert_eq!(w.check(9), ReplayVerdict::Accepted);
+        assert_eq!(w.check(9), ReplayVerdict::Replayed);
+        assert_eq!(w.check(10), ReplayVerdict::Replayed);
+    }
+
+    #[test]
+    fn replay_window_rejects_below_the_window_edge() {
+        let mut w = ReplayWindow::new();
+        assert_eq!(w.check(0), ReplayVerdict::Accepted);
+        assert_eq!(w.check(REPLAY_WINDOW_PACKETS), ReplayVerdict::Accepted);
+        // 0 is now exactly REPLAY_WINDOW_PACKETS behind the largest: off the window.
+        assert_eq!(w.check(0), ReplayVerdict::TooOld);
+        assert_eq!(w.check(REPLAY_WINDOW_PACKETS - 1), ReplayVerdict::Accepted);
+    }
+
+    #[test]
+    fn replay_window_advances_over_a_large_jump() {
+        let mut w = ReplayWindow::new();
+        assert_eq!(w.check(5), ReplayVerdict::Accepted);
+        assert_eq!(w.check(10_005), ReplayVerdict::Accepted);
+        assert_eq!(w.check(5), ReplayVerdict::TooOld);
+        assert_eq!(w.check(10_005), ReplayVerdict::Replayed);
+        assert_eq!(w.check(10_004), ReplayVerdict::Accepted);
+    }
 }
 
 #[cfg(test)]
@@ -1695,5 +1925,114 @@ mod connection_tests {
         conn.shared.congestion.lock().await.cwnd = 10_000.0;
         write_fut.await.unwrap();
         server_task.await.unwrap();
+    }
+
+    /// A captured 1-RTT datagram re-sent to the same connection must not be delivered twice:
+    /// the AEAD nonce is the cleartext packet number, so it still opens. RED before the replay
+    /// window (the application read it twice), GREEN after (the second datagram is refused and
+    /// counted).
+    #[tokio::test]
+    async fn a_replayed_datagram_is_delivered_once() {
+        let server = QuicEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap();
+            let (_, mut recv) = ConnTrait::accept_bi(&conn).await.unwrap();
+            let mut buf = vec![0u8; 64];
+            let n = recv.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"replay me");
+            let second = tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                recv.read(&mut buf),
+            )
+            .await;
+            assert!(
+                second.is_err(),
+                "a replayed datagram must not be delivered twice"
+            );
+            conn
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let client = QuicEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let conn = client.connect(addr).await.unwrap();
+        let frame = Frame::Stream {
+            stream_id: 0,
+            offset: 0,
+            fin: false,
+            data: b"replay me".to_vec(),
+        };
+        let sealed = seal_quic_packet(&conn.shared.send_key, &conn.shared.send_iv, 500, &[frame]);
+        conn.shared.socket.send_to(&sealed, addr).await.unwrap();
+        conn.shared.socket.send_to(&sealed, addr).await.unwrap();
+
+        let server_conn = server_task.await.unwrap();
+        let stats = server_conn.stats().await;
+        assert_eq!(stats.packets_accepted, 1, "{stats:?}");
+        assert_eq!(stats.packets_replayed, 1, "{stats:?}");
+    }
+
+    /// The incoming queue is bounded and lossless: with nobody reading, at most
+    /// `INCOMING_QUEUE_PACKETS` are buffered (the reader stops reading the socket), and once the
+    /// application drains, every packet still arrives. RED before the bound (all were queued),
+    /// GREEN after (64 held, the rest wait in the socket and are delivered on drain).
+    #[tokio::test]
+    async fn the_incoming_queue_is_bounded_and_lossless() {
+        const EXTRA: usize = 8;
+        let total = INCOMING_QUEUE_PACKETS + EXTRA;
+        let server = QuicEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap();
+            let (_, mut recv) = ConnTrait::accept_bi(&conn).await.unwrap();
+            // Let every datagram arrive while nobody reads.
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let depth = conn.shared.incoming.lock().await.len();
+            assert!(
+                depth <= INCOMING_QUEUE_PACKETS,
+                "incoming queue grew to {depth} > {INCOMING_QUEUE_PACKETS}"
+            );
+            let mut buf = vec![0u8; 64];
+            for i in 0..total {
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    recv.read(&mut buf),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("drain stalled after {i} of {total}"))
+                .unwrap();
+                assert_eq!(&buf[..n], b"queued");
+            }
+            conn
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let client = QuicEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let conn = client.connect(addr).await.unwrap();
+        for i in 0..total {
+            let frame = Frame::Stream {
+                stream_id: 0,
+                offset: 0,
+                fin: false,
+                data: b"queued".to_vec(),
+            };
+            let sealed =
+                seal_quic_packet(&conn.shared.send_key, &conn.shared.send_iv, 1_000 + i as u64, &[frame]);
+            conn.shared.socket.send_to(&sealed, addr).await.unwrap();
+        }
+
+        let server_conn = server_task.await.unwrap();
+        let stats = server_conn.stats().await;
+        assert!(
+            stats.incoming_queue_high_water <= INCOMING_QUEUE_PACKETS as u64,
+            "high water {} exceeds the bound",
+            stats.incoming_queue_high_water
+        );
+        assert!(
+            stats.incoming_queue_blocks > 0,
+            "the reader must have had to wait for the application"
+        );
     }
 }
