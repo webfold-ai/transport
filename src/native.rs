@@ -36,7 +36,12 @@
 //! ## Stream multiplexing
 //! TCP gives one bi-directional byte stream per connection. `open_bi`/`accept_bi` create logical
 //! streams multiplexed over that one TCP connection via sealed, length-prefixed frames (see
-//! `seal_frame`/`open_frame`).
+//! `seal_frame`/`read_sealed_frame`). Each frame names its stream, and each stream has its own
+//! receive buffer: a reader routes frames it encounters to the stream they name, so interleaved
+//! traffic on two streams arrives per-stream in order. Ids follow QUIC's bidirectional
+//! numbering (the client opens 0 mod 4, the server 1 mod 4); FIN and RESET are per stream, not
+//! per connection. See `docs/design/native-stream-demux.md` for the decision record and the
+//! remaining slices.
 
 use super::{BiStream, BoxFuture, Connection, PeerId, Transport};
 use crate::prim::{
@@ -47,7 +52,7 @@ use apeiron::map::hashtrinity::crypto::blake3;
 use std::collections::HashMap;
 use std::io;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -230,6 +235,54 @@ fn nonce_from_counter(counter: u64) -> [u8; 12] {
 /// length prefix can make the reader allocate.
 const MAX_FRAME_CIPHERTEXT: usize = 1 << 20;
 
+// ── Stream multiplexing ────────────────────────────────────────────────────────
+//
+// The frame plaintext is `[u32 stream word][u64 len][payload]`. The low 30 bits of the word
+// are the stream id; the top two are terminal flags (FIN, RESET), so a frame's byte layout is
+// unchanged and only the meaning of the high bits is new. Ids follow QUIC's bidirectional
+// numbering: the client opens 0 mod 4, the server 1 mod 4, so both sides can open streams on
+// one connection without colliding.
+
+/// Bits 0..=29 of the stream word: the stream id itself.
+const STREAM_ID_MASK: u32 = 0x3FFF_FFFF;
+/// Bit 31: no more data will be sent on this stream (the send side is finished).
+const STREAM_FIN: u32 = 1 << 31;
+/// Bit 30: this stream is aborted; buffered data is discarded and reads fail.
+const STREAM_RESET: u32 = 1 << 30;
+
+/// Most concurrent streams a peer may open on one connection. A frame for a new stream past
+/// it is refused (and answered with a reset), never buffered.
+const MAX_CONCURRENT_STREAMS: usize = 128;
+/// Per-stream receive buffer, in frames and in bytes. A stream past either cap is reset rather
+/// than letting one stream grow without bound.
+const MAX_STREAM_BUFFERED_FRAMES: usize = 64;
+const MAX_STREAM_BUFFERED_BYTES: usize = 1 << 20;
+
+/// Which end of the connection this is; decides the parity of the ids each side may open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamRole {
+    Client,
+    Server,
+}
+
+impl StreamRole {
+    /// The id parity this side opens (QUIC: client 0 mod 4, server 1 mod 4).
+    fn local_parity(self) -> u32 {
+        match self {
+            StreamRole::Client => 0,
+            StreamRole::Server => 1,
+        }
+    }
+
+    /// The id parity the peer opens.
+    fn peer_parity(self) -> u32 {
+        match self {
+            StreamRole::Client => 1,
+            StreamRole::Server => 0,
+        }
+    }
+}
+
 /// Read + open one sealed frame from `r`. Enforces strict counter monotonicity (the nonce
 /// counter must be strictly greater than the last one accepted) to reject replay of an old
 /// frame. Returns (stream_id, payload).
@@ -391,6 +444,7 @@ impl Transport for NativeEndpoint {
                 send_key,
                 recv_key,
                 peer_addr.map(|a| a.to_string()),
+                true, // this side dialed
             );
             let _ = connections;
             Ok(conn)
@@ -447,6 +501,7 @@ impl Transport for NativeEndpoint {
                                     send_key,
                                     recv_key,
                                     Some(peer_addr.to_string()),
+                                    false, // this side accepted
                                 );
                                 let _ = tx.send(conn).await;
                             });
@@ -467,14 +522,160 @@ impl Transport for NativeEndpoint {
 /// A native TCP connection — encrypted, authenticated, provides bi-directional streams via
 /// sealed frame multiplexing.
 pub struct NativeConnection {
+    shared: Arc<NativeShared>,
+    peer_id: PeerId,
+    remote_addr: Option<String>,
+}
+
+/// State shared by a connection and every stream half opened on it. Streams are demultiplexed
+/// by the id in each sealed frame: one read half, one map of per-stream receive buffers.
+struct NativeShared {
     read: Arc<tokio::sync::Mutex<OwnedReadHalf>>,
     write: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
-    peer_id: PeerId,
     send_key: [u8; 32],
     recv_key: [u8; 32],
-    send_counter: Arc<AtomicU64>,
-    recv_last_counter: Arc<AtomicU64>,
-    remote_addr: Option<String>,
+    /// Starts at 1 (not 0): `fetch_add(1, ..)` returns the pre-increment value, so the first
+    /// frame sent uses counter 1. 0 stays reserved as `recv_last_counter`'s "nothing accepted
+    /// yet" sentinel — see `read_sealed_frame`.
+    send_counter: AtomicU64,
+    recv_last_counter: AtomicU64,
+    role: StreamRole,
+    /// Next id this side may open (step 4: its parity is fixed by the role).
+    next_local_id: AtomicU32,
+    /// Receive state per stream id, created on the first frame for a peer-initiated id or when
+    /// this side opens one.
+    streams: tokio::sync::Mutex<HashMap<u32, Arc<StreamInbox>>>,
+    /// Peer-initiated ids waiting for `accept_bi`, in arrival order.
+    new_streams: tokio::sync::Mutex<std::collections::VecDeque<u32>>,
+    new_stream_notify: tokio::sync::Notify,
+    counters: StreamCounters,
+    /// The one frame reader has been started (see `ensure_reader_started`).
+    reader_started: AtomicBool,
+    closed: AtomicBool,
+}
+
+impl NativeShared {
+    /// The receive buffer for `id`, creating it if it does not exist yet.
+    async fn stream(&self, id: u32) -> Arc<StreamInbox> {
+        let mut map = self.streams.lock().await;
+        map.entry(id)
+            .or_insert_with(|| Arc::new(StreamInbox::new()))
+            .clone()
+    }
+
+    /// Deliver one opened frame to the stream it names. Called only by the connection's one
+    /// reader task, so frames are routed in wire order. A frame for a never-seen id is a new
+    /// peer stream when its id has the peer's parity and the stream count is under the cap;
+    /// anything else is refused (counted, and answered with a reset so the peer's stream fails
+    /// rather than hangs).
+    async fn route_frame(&self, word: u32, payload: Vec<u8>) {
+        let id = word & STREAM_ID_MASK;
+        let fin = word & STREAM_FIN != 0;
+        let reset = word & STREAM_RESET != 0;
+        // A terminal-only frame for a stream we never saw has nothing to reset: do not let it
+        // create stream state.
+        if reset && !self.streams.lock().await.contains_key(&id) {
+            return;
+        }
+        let (inbox, is_new) = {
+            let mut map = self.streams.lock().await;
+            match map.get(&id).cloned() {
+                Some(inbox) => (Some(inbox), false),
+                None if id % 4 == self.role.peer_parity() && map.len() < MAX_CONCURRENT_STREAMS => {
+                    let inbox = Arc::new(StreamInbox::new());
+                    map.insert(id, inbox.clone());
+                    (Some(inbox), true)
+                }
+                None => (None, false),
+            }
+        };
+        let Some(inbox) = inbox else {
+            self.counters
+                .rejected_frames
+                .fetch_add(1, Ordering::Relaxed);
+            // Tell the peer rather than let its stream hang: the id is refused, so its
+            // read side learns the truth.
+            let _ = self.send_raw_frame(id | STREAM_RESET, &[]).await;
+            return;
+        };
+        if is_new {
+            self.new_streams.lock().await.push_back(id);
+            self.new_stream_notify.notify_one();
+        }
+        self.counters.routed_frames.fetch_add(1, Ordering::Relaxed);
+        if reset {
+            inbox.mark_reset();
+        } else {
+            if !payload.is_empty() && !inbox.push(payload) {
+                // One stream must never grow without limit: reset it instead. True per-stream
+                // flow control (credits) is named as follow-up in the design note.
+                inbox.mark_reset();
+                self.counters
+                    .overflow_resets
+                    .fetch_add(1, Ordering::Relaxed);
+                let _ = self.send_raw_frame(id | STREAM_RESET, &[]).await;
+            }
+            if fin {
+                inbox.mark_fin();
+            }
+        }
+    }
+
+    /// Seal and write one frame under the connection's write half. The counter is taken under
+    /// the write lock so the counter order equals the wire order (the reader rejects any
+    /// counter not strictly greater than the last accepted one).
+    async fn send_raw_frame(&self, word: u32, payload: &[u8]) -> io::Result<()> {
+        let mut w = self.write.lock().await;
+        let n = self.send_counter.fetch_add(1, Ordering::SeqCst);
+        let sealed = seal_frame(&self.send_key, n, word, payload);
+        w.write_all(&sealed).await
+    }
+
+    /// Start the connection's single frame reader, once, on the first framed-stream use. It
+    /// owns the read half from then on: every opened frame is routed to the stream it names,
+    /// which is what lets `accept_bi` see a stream before anyone has read it. Callers that take
+    /// `raw_halves()` never start it (and must not mix the two paths).
+    fn ensure_reader_started(self: &Arc<Self>) {
+        if !self.reader_started.swap(true, Ordering::SeqCst) {
+            let shared = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    if shared.closed.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let mut r = shared.read.lock().await;
+                    let frame =
+                        read_sealed_frame(&mut r, &shared.recv_key, &shared.recv_last_counter)
+                            .await;
+                    drop(r);
+                    match frame {
+                        Ok((word, payload)) => shared.route_frame(word, payload).await,
+                        Err(e) => {
+                            // The connection ended under us. An orderly `close` already marked
+                            // every stream finished; anything else is a failure, reported to
+                            // every stream with the same error kind the read saw.
+                            if !shared.closed.swap(true, Ordering::SeqCst) {
+                                shared.fail_all_streams(e.kind()).await;
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// The connection is gone: every stream and every pending `accept` observes it.
+    async fn fail_all_streams(&self, kind: io::ErrorKind) {
+        let inboxes: Vec<Arc<StreamInbox>> = {
+            let map = self.streams.lock().await;
+            map.values().cloned().collect()
+        };
+        for inbox in inboxes {
+            inbox.mark_error(kind);
+        }
+        self.new_stream_notify.notify_waiters();
+    }
 }
 
 impl NativeConnection {
@@ -485,18 +686,31 @@ impl NativeConnection {
         send_key: [u8; 32],
         recv_key: [u8; 32],
         remote_addr: Option<String>,
+        is_client: bool,
     ) -> Self {
+        let role = if is_client {
+            StreamRole::Client
+        } else {
+            StreamRole::Server
+        };
         NativeConnection {
-            read: Arc::new(tokio::sync::Mutex::new(read)),
-            write: Arc::new(tokio::sync::Mutex::new(write)),
+            shared: Arc::new(NativeShared {
+                read: Arc::new(tokio::sync::Mutex::new(read)),
+                write: Arc::new(tokio::sync::Mutex::new(write)),
+                send_key,
+                recv_key,
+                send_counter: AtomicU64::new(1),
+                recv_last_counter: AtomicU64::new(0),
+                role,
+                next_local_id: AtomicU32::new(role.local_parity()),
+                streams: tokio::sync::Mutex::new(HashMap::new()),
+                new_streams: tokio::sync::Mutex::new(std::collections::VecDeque::new()),
+                new_stream_notify: tokio::sync::Notify::new(),
+                counters: StreamCounters::default(),
+                reader_started: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+            }),
             peer_id,
-            send_key,
-            recv_key,
-            // Starts at 1 (not 0): `fetch_add(1, ..)` returns the pre-increment value, so the
-            // first frame sent uses counter 1. 0 stays reserved as `recv_last_counter`'s "nothing
-            // accepted yet" sentinel — see `read_sealed_frame`.
-            send_counter: Arc::new(AtomicU64::new(1)),
-            recv_last_counter: Arc::new(AtomicU64::new(0)),
             remote_addr,
         }
     }
@@ -522,32 +736,25 @@ impl NativeConnection {
         Arc<tokio::sync::Mutex<OwnedReadHalf>>,
         Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
     ) {
-        (self.read.clone(), self.write.clone())
+        // Raw halves bypass the stream demux entirely; a caller taking these owns all framing.
+        (self.shared.read.clone(), self.shared.write.clone())
     }
 }
 
 impl Connection for NativeConnection {
     fn open_bi<'a>(&'a self) -> BoxFuture<'a, io::Result<(Box<dyn BiStream>, Box<dyn BiStream>)>> {
-        let read = self.read.clone();
-        let write = self.write.clone();
-        let send_key = self.send_key;
-        let recv_key = self.recv_key;
-        let send_counter = self.send_counter.clone();
-        let recv_last_counter = self.recv_last_counter.clone();
+        let shared = self.shared.clone();
+        shared.ensure_reader_started();
         Box::pin(async move {
-            let stream_id: u32 = 0; // simplified: single stream per open_bi call
+            let stream_id = shared.next_local_id.fetch_add(4, Ordering::SeqCst);
+            // Register the receive side now: the peer's replies on this bi-directional id arrive
+            // as frames and must find a buffer even if this side reads later.
+            shared.stream(stream_id).await;
             let send: Box<dyn BiStream> = Box::new(SealedStreamSend {
-                write,
+                shared: shared.clone(),
                 stream_id,
-                key: send_key,
-                counter: send_counter,
             });
-            let recv: Box<dyn BiStream> = Box::new(SealedStreamRecv {
-                read,
-                stream_id,
-                key: recv_key,
-                last_counter: recv_last_counter,
-            });
+            let recv: Box<dyn BiStream> = Box::new(SealedStreamRecv { shared, stream_id });
             Ok((send, recv))
         })
     }
@@ -555,7 +762,33 @@ impl Connection for NativeConnection {
     fn accept_bi<'a>(
         &'a self,
     ) -> BoxFuture<'a, io::Result<(Box<dyn BiStream>, Box<dyn BiStream>)>> {
-        self.open_bi()
+        let shared = self.shared.clone();
+        shared.ensure_reader_started();
+        Box::pin(async move {
+            loop {
+                // Register interest BEFORE checking the queue: `notify_one` stores one permit
+                // when nobody waits, so a push between the check and the await is not lost.
+                let notified = shared.new_stream_notify.notified();
+                if let Some(stream_id) = shared.new_streams.lock().await.pop_front() {
+                    let send: Box<dyn BiStream> = Box::new(SealedStreamSend {
+                        shared: shared.clone(),
+                        stream_id,
+                    });
+                    let recv: Box<dyn BiStream> = Box::new(SealedStreamRecv {
+                        shared: shared.clone(),
+                        stream_id,
+                    });
+                    return Ok((send, recv));
+                }
+                if shared.closed.load(Ordering::SeqCst) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed while waiting for a stream",
+                    ));
+                }
+                notified.await;
+            }
+        })
     }
 
     fn peer_id(&self) -> PeerId {
@@ -563,8 +796,18 @@ impl Connection for NativeConnection {
     }
 
     fn close<'a>(&'a self) -> BoxFuture<'a, io::Result<()>> {
-        let write = self.write.clone();
+        let shared = self.shared.clone();
         Box::pin(async move {
+            shared.closed.store(true, Ordering::SeqCst);
+            // Wake every stream reader: no more frames will arrive.
+            let inboxes: Vec<Arc<StreamInbox>> = {
+                let map = shared.streams.lock().await;
+                map.values().cloned().collect()
+            };
+            for inbox in inboxes {
+                inbox.mark_fin();
+            }
+            let write = shared.write.clone();
             let mut w = write.lock().await;
             w.shutdown().await
         })
@@ -573,10 +816,8 @@ impl Connection for NativeConnection {
 
 /// The send half of a sealed bi-directional stream.
 struct SealedStreamSend {
-    write: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    shared: Arc<NativeShared>,
     stream_id: u32,
-    key: [u8; 32],
-    counter: Arc<AtomicU64>,
 }
 
 impl BiStream for SealedStreamSend {
@@ -600,81 +841,95 @@ impl BiStream for SealedStreamSend {
 
     fn write_all<'a>(&'a mut self, data: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
         let data = data.to_vec();
+        let shared = self.shared.clone();
         let stream_id = self.stream_id;
-        let write = self.write.clone();
-        let key = self.key;
-        let counter = self.counter.clone();
         Box::pin(async move {
-            // Take the write lock FIRST, then the counter: the counter order must equal the wire
-            // order, because the receiver rejects any frame whose counter is not strictly greater
-            // than the last accepted one. Allocating it before the lock let two concurrent writers
-            // put counters 5 and 6 on the wire as 6 then 5 — and the connection died as a "replay".
-            let mut w = write.lock().await;
-            let n = counter.fetch_add(1, Ordering::SeqCst);
-            let sealed = seal_frame(&key, n, stream_id, &data);
-            w.write_all(&sealed).await
+            if data.is_empty() {
+                // An empty payload would be indistinguishable from EOF on the receive side.
+                return Ok(());
+            }
+            shared.send_raw_frame(stream_id, &data).await
         })
     }
 
     fn finish<'a>(&'a mut self) -> BoxFuture<'a, io::Result<()>> {
-        let write = self.write.clone();
+        let shared = self.shared.clone();
+        let stream_id = self.stream_id;
         Box::pin(async move {
-            let mut w = write.lock().await;
-            w.shutdown().await
+            // FIN closes THIS stream's send direction only; the connection (and every other
+            // stream) stays open. `Connection::close` is the connection-wide shutdown.
+            shared.send_raw_frame(stream_id | STREAM_FIN, &[]).await
         })
     }
 }
 
 /// The recv half of a sealed bi-directional stream.
 struct SealedStreamRecv {
-    read: Arc<tokio::sync::Mutex<OwnedReadHalf>>,
+    shared: Arc<NativeShared>,
     stream_id: u32,
-    key: [u8; 32],
-    last_counter: Arc<AtomicU64>,
+}
+
+impl SealedStreamRecv {
+    /// Read the next payload for this stream from its own buffer, waiting for the reader task
+    /// to route more. FIN reads as EOF, RESET as `ConnectionReset`.
+    async fn next_payload(&self) -> io::Result<Option<Vec<u8>>> {
+        let inbox = self.shared.stream(self.stream_id).await;
+        loop {
+            // `notify_one` stores a permit when nobody waits, and the check after creating the
+            // future covers a wake between the two, so nothing is lost.
+            let notified = inbox.notify.notified();
+            if let Some(payload) = inbox.try_pop() {
+                return Ok(Some(payload));
+            }
+            if inbox.is_reset() {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "stream reset by peer",
+                ));
+            }
+            if inbox.is_fin() {
+                return Ok(None);
+            }
+            if let Some(kind) = inbox.terminal_error() {
+                return Err(io::Error::new(kind, "connection closed"));
+            }
+            notified.await;
+        }
+    }
 }
 
 impl BiStream for SealedStreamRecv {
     fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, io::Result<usize>> {
-        let read = self.read.clone();
-        let stream_id = self.stream_id;
-        let key = self.key;
-        let last_counter = self.last_counter.clone();
         Box::pin(async move {
-            let mut r = read.lock().await;
-            let (frame_stream_id, payload) = read_sealed_frame(&mut r, &key, &last_counter).await?;
-            if frame_stream_id != stream_id {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "stream id mismatch",
-                ));
+            match self.next_payload().await? {
+                Some(payload) => {
+                    let n = payload.len().min(buf.len());
+                    buf[..n].copy_from_slice(&payload[..n]);
+                    Ok(n)
+                }
+                None => Ok(0),
             }
-            let to_copy = payload.len().min(buf.len());
-            buf[..to_copy].copy_from_slice(&payload[..to_copy]);
-            Ok(to_copy)
         })
     }
 
     fn read_exact<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, io::Result<()>> {
-        let read = self.read.clone();
-        let stream_id = self.stream_id;
-        let key = self.key;
-        let last_counter = self.last_counter.clone();
         Box::pin(async move {
-            let mut r = read.lock().await;
-            let (frame_stream_id, payload) = read_sealed_frame(&mut r, &key, &last_counter).await?;
-            if frame_stream_id != stream_id {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "stream id mismatch",
-                ));
+            let mut filled = 0;
+            while filled < buf.len() {
+                match self.next_payload().await? {
+                    Some(payload) => {
+                        let take = payload.len().min(buf.len() - filled);
+                        buf[filled..filled + take].copy_from_slice(&payload[..take]);
+                        filled += take;
+                    }
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "stream finished before the buffer was filled",
+                        ));
+                    }
+                }
             }
-            if payload.len() != buf.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "frame size mismatch",
-                ));
-            }
-            buf.copy_from_slice(&payload);
             Ok(())
         })
     }
@@ -693,6 +948,93 @@ impl BiStream for SealedStreamRecv {
     }
 }
 
+/// One stream's receive buffer: ordered payloads plus its terminal state.
+struct StreamInbox {
+    queue: Mutex<std::collections::VecDeque<Vec<u8>>>,
+    buffered_bytes: AtomicUsize,
+    fin: AtomicBool,
+    reset: AtomicBool,
+    /// Why the connection ended, when it did: reads return it after buffered data.
+    error: Mutex<Option<io::ErrorKind>>,
+    notify: tokio::sync::Notify,
+}
+
+impl StreamInbox {
+    fn new() -> Self {
+        StreamInbox {
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            buffered_bytes: AtomicUsize::new(0),
+            fin: AtomicBool::new(false),
+            reset: AtomicBool::new(false),
+            error: Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Buffer one payload. `false` when this stream is at its cap: the caller resets it.
+    fn push(&self, payload: Vec<u8>) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        let bytes = self.buffered_bytes.load(Ordering::Relaxed);
+        if queue.len() >= MAX_STREAM_BUFFERED_FRAMES
+            || bytes + payload.len() > MAX_STREAM_BUFFERED_BYTES
+        {
+            return false;
+        }
+        self.buffered_bytes
+            .fetch_add(payload.len(), Ordering::Relaxed);
+        queue.push_back(payload);
+        drop(queue);
+        self.notify.notify_one();
+        true
+    }
+
+    fn try_pop(&self) -> Option<Vec<u8>> {
+        let mut queue = self.queue.lock().unwrap();
+        let payload = queue.pop_front()?;
+        self.buffered_bytes
+            .fetch_sub(payload.len(), Ordering::Relaxed);
+        Some(payload)
+    }
+
+    fn mark_fin(&self) {
+        self.fin.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    fn mark_reset(&self) {
+        self.reset.store(true, Ordering::SeqCst);
+        let mut queue = self.queue.lock().unwrap();
+        queue.clear();
+        self.buffered_bytes.store(0, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    fn is_fin(&self) -> bool {
+        self.fin.load(Ordering::SeqCst)
+    }
+
+    fn is_reset(&self) -> bool {
+        self.reset.load(Ordering::SeqCst)
+    }
+
+    /// The connection ended abnormally: remember the error kind and wake readers.
+    fn mark_error(&self, kind: io::ErrorKind) {
+        *self.error.lock().unwrap() = Some(kind);
+        self.notify.notify_one();
+    }
+
+    fn terminal_error(&self) -> Option<io::ErrorKind> {
+        *self.error.lock().unwrap()
+    }
+}
+
+/// Per-connection counters for the stream demux (tests and diagnostics; no behaviour reads them).
+#[derive(Default)]
+struct StreamCounters {
+    routed_frames: AtomicU64,
+    rejected_frames: AtomicU64,
+    overflow_resets: AtomicU64,
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,7 +1047,8 @@ mod tests {
         assert!(addr.contains("127.0.0.1"));
     }
 
-    /// Concurrent writers on one connection must not trip the receiver's replay check.
+    /// Concurrent writers on one connection must not trip the receiver's replay check, and each
+    /// stream must deliver its own frames in send order.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_writers_never_produce_out_of_order_counters() {
         // Needs real parallelism: on a single-threaded runtime nothing can run between taking a
@@ -715,19 +1058,29 @@ mod tests {
         let server = NativeEndpoint::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap();
         let reader = tokio::spawn(async move {
-            let conn = Transport::accept(&server).await.unwrap();
-            let (_, mut recv) = Connection::accept_bi(&conn).await.unwrap();
-            let mut got = 0usize;
-            let mut buf = [0u8; 16];
-            while got < WRITERS * PER_WRITER {
-                let n = recv
-                    .read(&mut buf)
-                    .await
-                    .expect("no frame may be rejected as a replay");
-                assert_eq!(n, 16);
-                got += 1;
+            let conn = std::sync::Arc::new(Transport::accept(&server).await.unwrap());
+            let mut readers = Vec::new();
+            for _ in 0..WRITERS {
+                let conn = conn.clone();
+                readers.push(tokio::spawn(async move {
+                    let (_, mut recv) = Connection::accept_bi(&*conn).await.unwrap();
+                    let mut buf = [0u8; 16];
+                    for expected in 0..PER_WRITER {
+                        recv.read_exact(&mut buf)
+                            .await
+                            .expect("no frame may be rejected as a replay");
+                        assert_eq!(
+                            u64::from_le_bytes(buf[8..].try_into().unwrap()),
+                            expected as u64,
+                            "one stream's frames must arrive in send order"
+                        );
+                    }
+                }));
             }
-            got
+            for r in readers {
+                r.await.unwrap();
+            }
+            WRITERS * PER_WRITER
         });
         let client = NativeEndpoint::bind("127.0.0.1:0").await.unwrap();
         let conn = std::sync::Arc::new(Transport::connect(&client, &addr, b"test").await.unwrap());
@@ -754,6 +1107,156 @@ mod tests {
                 .unwrap(),
             WRITERS * PER_WRITER
         );
+    }
+
+    /// Interleaved writes on two stream ids must arrive per-stream, in each stream's own order.
+    /// RED before the demux (both halves shared one queue, so a reader got the other stream's
+    /// frames), GREEN after.
+    #[tokio::test]
+    async fn interleaved_writes_on_two_streams_arrive_per_stream_in_order() {
+        let server = NativeEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let conn = Transport::accept(&server).await.unwrap();
+            let mut streams = Vec::new();
+            for _ in 0..2 {
+                let (_, recv) = Connection::accept_bi(&conn).await.unwrap();
+                streams.push(recv);
+            }
+            // Read the streams one after the other: on a shared queue the first read would
+            // consume the other stream's frame (a deterministic RED before the demux).
+            for mut recv in streams {
+                let mut buf = [0u8; 8];
+                let n = recv.read(&mut buf).await.unwrap();
+                assert_eq!(n, 2);
+                assert_eq!(buf[1], b'1', "the first frame of a stream is its 1");
+                let tag = buf[0];
+                let n = recv.read(&mut buf).await.unwrap();
+                assert_eq!(n, 2);
+                assert_eq!(
+                    &buf[..2],
+                    &[tag, b'2'],
+                    "a stream never sees the other's frame"
+                );
+            }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let client = NativeEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let conn = Transport::connect(&client, &addr, b"t").await.unwrap();
+        let (mut a, _) = Connection::open_bi(&conn).await.unwrap();
+        let (mut b, _) = Connection::open_bi(&conn).await.unwrap();
+        a.write_all(b"a1").await.unwrap();
+        b.write_all(b"b1").await.unwrap();
+        a.write_all(b"a2").await.unwrap();
+        b.write_all(b"b2").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), server_task)
+            .await
+            .expect("both streams must complete")
+            .unwrap();
+    }
+
+    /// FIN is per stream: finishing one stream reads as EOF there, while the other stream stays
+    /// open and readable until it is finished too. RED before the demux (`finish` shut the whole
+    /// connection's write half), GREEN after.
+    #[tokio::test]
+    async fn fin_on_one_stream_does_not_finish_the_connection() {
+        let server = NativeEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let conn = std::sync::Arc::new(Transport::accept(&server).await.unwrap());
+            let mut readers = Vec::new();
+            for _ in 0..2 {
+                let conn = conn.clone();
+                readers.push(tokio::spawn(async move {
+                    let (_, mut recv) = Connection::accept_bi(&*conn).await.unwrap();
+                    let mut buf = [0u8; 8];
+                    let n = recv.read(&mut buf).await.unwrap();
+                    assert_eq!(n, 1);
+                    let tag = buf[0];
+                    if tag == b'a' {
+                        // The peer finished this stream: EOF here, and only here.
+                        assert_eq!(
+                            recv.read(&mut buf).await.unwrap(),
+                            0,
+                            "FIN must read as EOF"
+                        );
+                    } else {
+                        // The peer has NOT finished this stream: no EOF and no error yet.
+                        let pending = tokio::time::timeout(
+                            std::time::Duration::from_millis(150),
+                            recv.read(&mut buf),
+                        )
+                        .await;
+                        assert!(
+                            pending.is_err(),
+                            "FIN on the other stream must not end this one"
+                        );
+                        assert_eq!(
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                recv.read(&mut buf)
+                            )
+                            .await
+                            .unwrap()
+                            .unwrap(),
+                            0
+                        );
+                    }
+                }));
+            }
+            for r in readers {
+                r.await.unwrap();
+            }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let client = NativeEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let conn = Transport::connect(&client, &addr, b"t").await.unwrap();
+        let (mut a, _) = Connection::open_bi(&conn).await.unwrap();
+        let (mut b, _) = Connection::open_bi(&conn).await.unwrap();
+        a.write_all(b"a").await.unwrap();
+        a.finish().await.unwrap();
+        b.write_all(b"b").await.unwrap();
+        // Give the server time to observe that B is still open, then finish it.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        b.finish().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), server_task)
+            .await
+            .expect("both streams must complete")
+            .unwrap();
+    }
+
+    /// Documented treatment of a frame for an id the sender may not open: it is refused and
+    /// counted, and it never creates a stream. (The peer's parity is fixed by its role: a client
+    /// opens 0 mod 4, so id 1 from a client is refused by the server.)
+    #[tokio::test]
+    async fn a_frame_for_a_wrong_parity_id_is_refused() {
+        let server = NativeEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let conn = Transport::accept(&server).await.unwrap();
+            // No framed read is issued here, so start the frame reader explicitly: it is what
+            // routes (and refuses) incoming frames.
+            conn.shared.ensure_reader_started();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(
+                conn.shared.counters.rejected_frames.load(Ordering::Relaxed),
+                1
+            );
+            assert!(conn.shared.new_streams.lock().await.is_empty());
+            assert!(conn.shared.streams.lock().await.get(&1).is_none());
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let client = NativeEndpoint::bind("127.0.0.1:0").await.unwrap();
+        let conn = Transport::connect(&client, &addr, b"t").await.unwrap();
+        // Id 1 is the server's to open, not the client's.
+        conn.shared.send_raw_frame(1, b"rogue").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("server must observe the refused frame")
+            .unwrap();
     }
 
     /// An unauthenticated length prefix must not make the reader allocate gigabytes.
