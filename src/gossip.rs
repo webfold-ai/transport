@@ -514,12 +514,21 @@ mod tests {
 
         let observe = async {
             let connection = wrong.accept().await.expect("authenticated connection");
-            let (_send, mut receive) = connection.accept_bi().await.unwrap();
-            let mut frame = [0; 1];
-            assert_eq!(
-                receive.read(&mut frame).await.unwrap_err().kind(),
-                std::io::ErrorKind::UnexpectedEof
-            );
+            // The sender never opens a stream on this connection: `accept_bi` either reports
+            // the closed connection, or (if it raced the close) hands back a stream whose read
+            // reports EOF. Either way, no frame was written to the unexpected identity.
+            match connection.accept_bi().await {
+                Ok((_send, mut receive)) => {
+                    let mut frame = [0; 1];
+                    assert_eq!(
+                        receive.read(&mut frame).await.unwrap_err().kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                    );
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+                }
+            }
         };
         let (sent, checked) = tokio::join!(
             topic.broadcast(Bytes::from_static(b"fixture payload")),
