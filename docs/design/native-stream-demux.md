@@ -65,29 +65,58 @@ Rejected: having `accept_bi` read frames itself (it deadlocks against a stream r
 blocked in a read while a new stream waits in the queue, and it made accept and read compete
 for the read lock).
 
-### Unknown stream ids: open if legal, refuse and reset otherwise
+### Unknown stream ids: in-order open, stale discard, refuse the rest
 
-A frame for an id with no state:
+Each side opens ids in order (its parity + 4 each time), and ids are never reused, so the
+receiver keeps one number per direction instead of remembering every closed stream:
+`peer_next` (the next peer id that may open) and the local allocator. A frame for an id with no
+state:
 
-* **peer parity and under the cap** (`MAX_CONCURRENT_STREAMS = 128`): it is a new stream - state
-  is created, and `accept_bi` returns it in arrival order.
-* **anything else** (wrong parity, over the cap): the frame is dropped, counted
-  (`rejected_frames`), and answered with a RESET for that id so the peer's stream fails instead
-  of hanging.
+* **peer parity, id == `peer_next`, under the cap** (`MAX_CONCURRENT_STREAMS = 128` per
+  direction): it is a new stream - state is created, `peer_next` advances by 4, and `accept_bi`
+  returns it in arrival order.
+* **peer parity, id < `peer_next`**: stale (its stream was reclaimed) - dropped and counted
+  (`stale_frames`), no reset.
+* **anything else** (wrong parity, an out-of-order jump, over the cap): dropped, counted
+  (`rejected_frames`), and answered with a RESET so the peer's stream fails instead of hanging.
+  Opens must therefore be in order; that is the documented contract, and both ends of this
+  implementation follow it.
 * A RESET for an id with no state is ignored (nothing to reset) rather than creating state.
+
+### Reclamation and the cap
+
+A stream's map entry is removed once its receive side is terminal (FIN or RESET) and its send
+side has been finished - `maybe_reclaim` runs on both events. The per-direction cap counts
+LIVE streams (`peer_live` / `local_live`), so cycling through streams never locks a side out;
+a peer that keeps 128 streams open forever still hits the cap, which is what a cap is for. A
+stream half keeps its `Arc<StreamInbox>` after the map entry is gone, so a reader that already
+held the half still sees its buffered data and its EOF/error. Late frames for the reclaimed id
+are stale by the rule above, never a new stream.
 
 ### FIN and RESET are per stream
 
 FIN marks that stream's receive direction finished: queued data is still delivered, then reads
 return EOF (`Ok(0)`). It does not touch the connection or any other stream. RESET discards
 queued data and makes reads fail with `ConnectionReset`. `Connection::close` remains the
-connection-wide shutdown (it marks every stream finished and shuts the write half).
+connection-wide shutdown: it marks every stream finished, wakes every pending `accept_bi` (they
+resolve with `Err(UnexpectedEof)`), wakes the reader task so it stops, and shuts the write half.
 
-### Per-stream buffering: bounded, reset on overflow
+### Per-stream buffering: bounded by backpressure, never dropped
 
-Each stream buffers at most 64 frames or 1 MiB. A stream past either cap is RESET (and counted,
-`overflow_resets`) rather than growing. This is the smallest correct bound; true per-stream
-flow control is follow-up (below).
+Each stream buffers at most 1024 frames or 1 MiB. When a stream is full the reader task waits
+for the application to drain it (`StreamInbox::push` awaits space) instead of dropping, resetting
+or growing: the data is lossless and memory is bounded. The cost is head-of-line blocking on the
+connection - a stream nobody reads stalls the others - which is exactly what per-stream flow
+control (follow-up) removes. The frame cap bounds per-frame bookkeeping, the byte cap bounds the
+payload.
+
+### RESET and FIN are terminal
+
+Once a stream is reset (explicitly by the peer, or by the connection failing), every later frame
+for it is discarded and reads return `ConnectionReset`; the buffered data is dropped. After FIN,
+later frames are discarded too and reads drain the buffer then return EOF. Neither terminal state
+is ever bypassed by a later frame - the earlier defect was `try_pop` before the terminal check,
+which delivered post-reset data around the gap.
 
 ### `read_exact`
 
@@ -102,17 +131,18 @@ per-stream cap, `read_exact`, and counters.
 
 Named follow-up (not faked):
 
-* **Per-stream flow control/backpressure.** Today one stream past its cap is reset; the proper
-  fix is credit-based flow control (`MAX_STREAM_DATA`), so a slow consumer slows only its
-  stream. The cap is a bound, not flow control.
+* **Per-stream flow control.** Today a full stream backpressures the whole connection
+  (head-of-line); the fix is credit-based flow control (`MAX_STREAM_DATA`), so a slow consumer
+  slows only its stream.
 * **Offset reassembly.** STREAM offsets are still not reassembled (each frame is handed up
   whole), so a retransmission can duplicate bytes. Separate report finding.
-* **Short-buffer remainder.** A read into a buffer smaller than the payload still drops the
-  tail (the report's separate finding); with `read_exact` fixed the streaming API can now be
-  used correctly, but `read` keeps the old behaviour.
+* **Short-buffer remainder.** Fixed in round 1: `SealedStreamRecv` keeps the tail of a payload
+  that did not fit and serves it on the next read.
 * **MAX_STREAMS negotiation.** The 128 cap is a constant, not negotiated with the peer.
 * **Protocol versioning** for mixed-version peers, as above.
 * Zero-copy: payloads are still copied per frame.
+* `open_bi` after the connection died now fails instead of creating an inbox that never gets a
+  terminal state (round 1 non-gating note): the registration checks `closed` under the map lock.
 
 ## Tests
 
@@ -125,8 +155,14 @@ Behavioural, over real loopback connections:
   stream stays open until it is finished. RED on the previous code (`finish` shut the whole
   write half: measured `BrokenPipe` on the other stream).
 * `a_frame_for_a_wrong_parity_id_is_refused` - the documented unknown-id treatment.
-* `concurrent_writers_never_produce_out_of_order_counters` - rewritten for eight real streams:
-  each stream delivers its frames in send order and no frame is rejected as a replay.
+* `concurrent_writers_never_produce_out_of_order_counters` - eight real streams: each stream
+  delivers its frames in send order and no frame is rejected as a replay.
+* `a_reset_stream_never_delivers_later_frames` - a frame after RESET is discarded, reads end in
+  `ConnectionReset` (round 1 review G1).
+* `close_wakes_a_pending_accept` - a parked `accept_bi` resolves within the bound after
+  `close()` (round 1 review G2).
+* `streams_are_reclaimed_and_the_cap_counts_live_streams` - 200 sequential streams on one
+  connection, with the live maps bounded at the end (round 1 review G3).
 
 `gossip::tests::networked_broadcast_writes_no_frame_to_an_unexpected_identity` was updated: with
 a real `accept_bi`, a peer that opens no stream and closes gives `Err(UnexpectedEof)` from
