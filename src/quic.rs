@@ -1059,11 +1059,7 @@ impl QuicConnection {
             packets_replayed: self.shared.stats.replayed.load(Ordering::Relaxed),
             packets_too_old: self.shared.stats.too_old.load(Ordering::Relaxed),
             incoming_queue_blocks: self.shared.stats.queue_blocks.load(Ordering::Relaxed),
-            incoming_queue_high_water: self
-                .shared
-                .stats
-                .queue_high_water
-                .load(Ordering::Relaxed),
+            incoming_queue_high_water: self.shared.stats.queue_high_water.load(Ordering::Relaxed),
         }
     }
 }
@@ -1941,11 +1937,9 @@ mod connection_tests {
             let mut buf = vec![0u8; 64];
             let n = recv.read(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"replay me");
-            let second = tokio::time::timeout(
-                std::time::Duration::from_millis(300),
-                recv.read(&mut buf),
-            )
-            .await;
+            let second =
+                tokio::time::timeout(std::time::Duration::from_millis(300), recv.read(&mut buf))
+                    .await;
             assert!(
                 second.is_err(),
                 "a replayed datagram must not be delivered twice"
@@ -1995,13 +1989,11 @@ mod connection_tests {
             );
             let mut buf = vec![0u8; 64];
             for i in 0..total {
-                let n = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    recv.read(&mut buf),
-                )
-                .await
-                .unwrap_or_else(|_| panic!("drain stalled after {i} of {total}"))
-                .unwrap();
+                let n =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), recv.read(&mut buf))
+                        .await
+                        .unwrap_or_else(|_| panic!("drain stalled after {i} of {total}"))
+                        .unwrap();
                 assert_eq!(&buf[..n], b"queued");
             }
             conn
@@ -2018,8 +2010,12 @@ mod connection_tests {
                 fin: false,
                 data: b"queued".to_vec(),
             };
-            let sealed =
-                seal_quic_packet(&conn.shared.send_key, &conn.shared.send_iv, 1_000 + i as u64, &[frame]);
+            let sealed = seal_quic_packet(
+                &conn.shared.send_key,
+                &conn.shared.send_iv,
+                1_000 + i as u64,
+                &[frame],
+            );
             conn.shared.socket.send_to(&sealed, addr).await.unwrap();
         }
 
