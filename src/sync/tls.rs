@@ -599,10 +599,21 @@ pub mod client {
         /// Bulk receive to EOF — the Web sweep: read every record (I/O), then decrypt
         /// across all cores, concatenate application data in order.
         pub fn recv_all(&mut self) -> io::Result<Vec<u8>> {
+            let max = crate::sync::http::max_response_bytes();
             let mut records: Vec<Vec<u8>> = Vec::new();
+            let mut total: u64 = 0;
             loop {
                 match Self::read_record(&mut self.sock) {
-                    Ok((0x17, body)) => records.push(body),
+                    Ok((0x17, body)) => {
+                        // The cap bounds the READ, not just the result: a peer that
+                        // keeps sending is refused once the plaintext crosses it, so
+                        // the records held never exceed it by more than one record.
+                        total = total.saturating_add(body.len() as u64);
+                        if total > max {
+                            return Err(crate::sync::http::too_large());
+                        }
+                        records.push(body)
+                    }
                     Ok((_, _)) => {}
                     Err(ref e) if e.kind() == ErrorKind::UnexpectedEof => break,
                     Err(e) => return Err(e),
@@ -1038,107 +1049,17 @@ pub mod client {
             self.read_response()
         }
 
+        /// One response, read through the SAME capped, overflow-checked reader as the
+        /// plain-HTTP path: the private copy of the chunked decoder that lived here
+        /// predated the checked-arithmetic and cap fixes and kept its own bugs.
         fn read_response(&mut self) -> io::Result<crate::sync::http::Response> {
-            let mut buf: Vec<u8> = Vec::new();
-            let hdr_end = loop {
-                if let Some(i) = find(&buf, b"\r\n\r\n") {
-                    break i;
-                }
-                let mut tmp = [0u8; 8192];
-                let n = Read::read(self, &mut tmp)?;
-                if n == 0 {
-                    return Err(Error::new(ErrorKind::UnexpectedEof, "no response headers"));
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            };
-            let head = std::str::from_utf8(&buf[..hdr_end])
-                .map_err(|_| Error::new(ErrorKind::InvalidData, "non-utf8 headers"))?;
-            let mut lines = head.split("\r\n");
-            let status_line = lines.next().unwrap_or("");
-            let status = status_line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse::<u16>().ok())
-                .ok_or_else(|| {
-                    Error::new(ErrorKind::InvalidData, format!("bad status: {status_line}"))
-                })?;
-            let mut headers = Vec::new();
-            let mut clen: Option<usize> = None;
-            let mut chunked = false;
-            for l in lines {
-                if let Some((k, v)) = l.split_once(':') {
-                    let k = k.trim().to_string();
-                    let v = v.trim().to_string();
-                    if k.eq_ignore_ascii_case("content-length") {
-                        clen = v.parse().ok();
-                    }
-                    if k.eq_ignore_ascii_case("transfer-encoding")
-                        && v.eq_ignore_ascii_case("chunked")
-                    {
-                        chunked = true;
-                    }
-                    headers.push((k, v));
-                }
-            }
-            let mut body: Vec<u8> = buf[hdr_end + 4..].to_vec();
-            if chunked {
-                while find(&body, b"\r\n0\r\n\r\n").is_none()
-                    && find(&body, b"0\r\n\r\n") != Some(0)
-                {
-                    let mut tmp = [0u8; 8192];
-                    let n = Read::read(self, &mut tmp)?;
-                    if n == 0 {
-                        break;
-                    }
-                    body.extend_from_slice(&tmp[..n]);
-                }
-                body = dechunk(&body);
-            } else {
-                let want = clen.unwrap_or(0);
-                while body.len() < want {
-                    let need = want - body.len();
-                    let mut tmp = vec![0u8; need.min(65536)];
-                    let n = Read::read(self, &mut tmp)?;
-                    if n == 0 {
-                        break;
-                    }
-                    body.extend_from_slice(&tmp[..n]);
-                }
-                body.truncate(want);
-            }
-            Ok(crate::sync::http::Response {
-                status,
-                headers,
-                body,
-            })
-        }
-    }
-
-    fn dechunk(b: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut p = 0;
-        while p < b.len() {
-            let Some(nl) = find(&b[p..], b"\r\n") else {
-                break;
-            };
-            let size = usize::from_str_radix(
-                std::str::from_utf8(&b[p..p + nl])
-                    .unwrap_or("0")
-                    .trim()
-                    .split(';')
-                    .next()
-                    .unwrap_or("0"),
-                16,
+            crate::sync::http::read_response_ext(
+                self,
+                false,
+                crate::sync::http::max_response_bytes(),
+                false,
             )
-            .unwrap_or(0);
-            p += nl + 2;
-            if size == 0 || p + size > b.len() {
-                break;
-            }
-            out.extend_from_slice(&b[p..p + size]);
-            p += size + 2;
         }
-        out
     }
 
     impl Write for TlsClient {
@@ -1675,6 +1596,126 @@ pub mod client {
                 Ok(_) => {}
                 Err(e) => unreachable!("AutoMTLS handshake against the real provider failed: {e}"),
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod response_hardening {
+        use super::*;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        const KEY: [u8; 16] = [0x42; 16];
+        const IV: [u8; 12] = [0x24; 12];
+
+        /// The response cap is process-wide, so tests that move it hold this lock and
+        /// restore the old value on drop.
+        static CAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        struct RestoreCap(u64);
+        impl Drop for RestoreCap {
+            fn drop(&mut self) {
+                crate::sync::http::set_max_response_bytes(self.0);
+            }
+        }
+
+        /// Seal `pieces` as consecutive application-data records, exactly as a server
+        /// would, so the client's real record layer reads them back.
+        fn sealed(pieces: &[&[u8]]) -> Vec<u8> {
+            let gcm = GcmKey::new(&KEY);
+            let mut out = Vec::new();
+            for (seq, piece) in pieces.iter().enumerate() {
+                out.extend_from_slice(&seal_record(&gcm, &IV, seq as u64, &with_type(piece, 0x17)));
+            }
+            out
+        }
+
+        /// What the client actually took off the wire: the measure of "the cap was
+        /// enforced while reading, not after buffering everything".
+        struct Counting {
+            inner: UnixStream,
+            read: Arc<AtomicUsize>,
+        }
+        impl Read for Counting {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.read.fetch_add(n, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        impl Write for Counting {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.inner.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        /// A hand-built TlsClient over a socketpair - no handshake is needed to exercise
+        /// the response reader - fed `wire` as if from a server that then closes.
+        fn client_with(wire: &[u8], counting: Option<Arc<AtomicUsize>>) -> TlsClient {
+            let (c, mut s) = UnixStream::pair().expect("socketpair");
+            s.write_all(wire).expect("queue the server records");
+            drop(s); // EOF after the queued records, as a real peer's close gives
+            let sock: Box<dyn Sock> = match counting {
+                Some(n) => Box::new(Counting { inner: c, read: n }),
+                None => Box::new(c),
+            };
+            TlsClient {
+                sock,
+                host_hdr: "h".into(),
+                c_gcm: GcmKey::new(&KEY),
+                c_iv: IV,
+                c_seq: 0,
+                s_gcm: GcmKey::new(&KEY),
+                s_iv: IV,
+                s_seq: 0,
+                inbuf: Vec::new(),
+                inpos: 0,
+            }
+        }
+
+        /// Regression (Orca item 343, strix deep pass): the private chunked decoder in
+        /// this module used the peer's chunk size unchecked, so a crafted size near
+        /// usize::MAX wrapped the bounds check and panicked on the slice index. The
+        /// response is now refused with the typed error the other decoder returns.
+        #[test]
+        fn a_crafted_chunk_size_is_refused_instead_of_wrapping() {
+            let wire = sealed(&[
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+                b"ffffffffffffffff\r\nab\r\n",
+            ]);
+            let mut client = client_with(&wire, None);
+            let e = client
+                .read_response()
+                .err()
+                .expect("accepted a chunk size that cannot be addressed");
+            assert_eq!(e.kind(), ErrorKind::InvalidData, "{e}");
+        }
+
+        /// Regression (Orca item 343, strix deep pass): recv_all read to EOF into memory
+        /// with no cap, so the configured response cap applied only after the whole body
+        /// was buffered. The cap now bounds the read itself.
+        #[test]
+        fn recv_all_stops_at_the_response_cap() {
+            let _guard = CAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _restore = RestoreCap(crate::sync::http::max_response_bytes());
+            crate::sync::http::set_max_response_bytes(4096);
+
+            let pieces: Vec<Vec<u8>> = (0..10).map(|_| vec![0x41u8; 1024]).collect();
+            let refs: Vec<&[u8]> = pieces.iter().map(|p| p.as_slice()).collect();
+            let wire = sealed(&refs);
+            let read = Arc::new(AtomicUsize::new(0));
+            let mut client = client_with(&wire, Some(read.clone()));
+            let e = client.recv_all().err().expect("buffered past the cap");
+            assert_eq!(e.kind(), ErrorKind::InvalidData, "{e}");
+            let n = read.load(Ordering::Relaxed);
+            assert!(
+                n <= 4096 + 2048,
+                "read {n} bytes off the wire under a 4096-byte cap"
+            );
         }
     }
 }
