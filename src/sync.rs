@@ -4869,6 +4869,17 @@ pub mod http2 {
 
     const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
+    /// RFC 9113 §6.5.2: the default SETTINGS_MAX_FRAME_SIZE and the smallest value a
+    /// peer may advertise. We advertise it ourselves, so it is also what we accept.
+    const BASE_MAX_FRAME_SIZE: usize = 16 * 1024;
+    /// RFC 9113 §6.5.2: the largest SETTINGS_MAX_FRAME_SIZE a peer may advertise. A
+    /// frame's length is a 24-bit field, so no frame can even encode more than this.
+    const HARD_MAX_FRAME_SIZE: usize = (1 << 24) - 1;
+    const SETTING_MAX_FRAME_SIZE: u16 = 0x5;
+    /// RFC 9113 §7 connection error codes.
+    const ERROR_PROTOCOL: u32 = 0x1;
+    const ERROR_FRAME_SIZE: u32 = 0x6;
+
     struct FrameHeader {
         len: usize,
         ty: u8,
@@ -4910,11 +4921,90 @@ pub mod http2 {
         })
     }
 
-    fn read_frame(r: &mut impl Read) -> io::Result<(FrameHeader, Vec<u8>)> {
-        let h = read_frame_header(r)?;
+    /// Read one frame, refusing any frame longer than `max_frame_size` from its
+    /// 9-byte header: RFC 9113 §4.2 makes a frame larger than the receiver's
+    /// advertised SETTINGS_MAX_FRAME_SIZE a connection error (FRAME_SIZE_ERROR), so
+    /// the peer gets a GOAWAY and not one payload byte is allocated or read for a
+    /// length it merely declared.
+    fn read_frame(
+        io: &mut (impl Read + Write),
+        max_frame_size: usize,
+    ) -> io::Result<(FrameHeader, Vec<u8>)> {
+        let h = read_frame_header(io)?;
+        if h.len > max_frame_size {
+            let _ = write_goaway(io, 0, ERROR_FRAME_SIZE);
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "HTTP/2 frame length {} exceeds SETTINGS_MAX_FRAME_SIZE {max_frame_size}",
+                    h.len
+                ),
+            ));
+        }
         let mut payload = vec![0u8; h.len];
-        r.read_exact(&mut payload)?;
+        io.read_exact(&mut payload)?;
         Ok((h, payload))
+    }
+
+    fn write_goaway(w: &mut impl Write, last_stream_id: u32, code: u32) -> io::Result<()> {
+        let mut p = Vec::with_capacity(8);
+        p.extend_from_slice(&(last_stream_id & 0x7fff_ffff).to_be_bytes());
+        p.extend_from_slice(&code.to_be_bytes());
+        write_frame(w, FRAME_GOAWAY, 0, 0, &p)
+    }
+
+    /// Send `body` as DATA frames no longer than the peer's advertised
+    /// SETTINGS_MAX_FRAME_SIZE (RFC 9113 §6.5.2 bounds what WE may send by what the
+    /// peer accepts), END_STREAM on the last one.
+    fn write_data(
+        w: &mut impl Write,
+        stream_id: u32,
+        body: &[u8],
+        max_frame_size: usize,
+    ) -> io::Result<()> {
+        let mut rest = body;
+        loop {
+            let n = rest.len().min(max_frame_size);
+            let (chunk, tail) = rest.split_at(n);
+            let flags = if tail.is_empty() { FLAG_END_STREAM } else { 0 };
+            write_frame(w, FRAME_DATA, flags, stream_id, chunk)?;
+            rest = tail;
+            if rest.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Apply a peer SETTINGS payload. RFC 9113 §6.5: a length that is not a multiple
+    /// of six is a connection error; §6.5.2 bounds SETTINGS_MAX_FRAME_SIZE to
+    /// 16384..=16777215. Either is answered with GOAWAY(PROTOCOL_ERROR).
+    fn settings_refusal(io: &mut (impl Read + Write), why: &str) -> io::Result<()> {
+        let _ = write_goaway(io, 0, ERROR_PROTOCOL);
+        Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid peer SETTINGS: {why}"),
+        ))
+    }
+
+    fn apply_settings(
+        io: &mut (impl Read + Write),
+        payload: &[u8],
+        peer_max_frame_size: &mut usize,
+    ) -> io::Result<()> {
+        if payload.len() % 6 != 0 {
+            return settings_refusal(io, "length is not a multiple of six");
+        }
+        for entry in payload.chunks_exact(6) {
+            let id = u16::from_be_bytes([entry[0], entry[1]]);
+            let value = u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]);
+            if id == SETTING_MAX_FRAME_SIZE {
+                if !(BASE_MAX_FRAME_SIZE as u32..=HARD_MAX_FRAME_SIZE as u32).contains(&value) {
+                    return settings_refusal(io, "SETTINGS_MAX_FRAME_SIZE out of range");
+                }
+                *peer_max_frame_size = value as usize;
+            }
+        }
+        Ok(())
     }
 
     /// One SETTINGS parameter as `(id, value)`, encoded as 6 bytes (u16 id + u32 value).
@@ -4959,7 +5049,11 @@ pub mod http2 {
             FRAME_SETTINGS,
             0,
             0,
-            &encode_settings(&[(0x3, 100), (0x4, 1 << 24)]),
+            &encode_settings(&[
+                (0x3, 100),
+                (0x4, 1 << 24),
+                (SETTING_MAX_FRAME_SIZE, BASE_MAX_FRAME_SIZE as u32),
+            ]),
         )?;
         write_frame(io, FRAME_WINDOW_UPDATE, 0, 0, &0x0fff_ffffu32.to_be_bytes())?;
 
@@ -4968,15 +5062,18 @@ pub mod http2 {
         let mut response_body = Vec::new();
         let mut trailers: Vec<(String, String)> = Vec::new();
         let mut got_settings_from_peer = false;
+        // What the peer says IT can receive; our own frames stay within it.
+        let mut peer_max_frame_size = BASE_MAX_FRAME_SIZE;
 
         // Read (and ack) the peer's own SETTINGS before sending HEADERS/DATA — some
         // HTTP/2 servers are strict about not seeing stream frames pipelined ahead of
         // the initial SETTINGS exchange completing, even though the spec technically
         // permits it.
         while !got_settings_from_peer {
-            let (h, payload) = read_frame(io)?;
+            let (h, payload) = read_frame(io, BASE_MAX_FRAME_SIZE)?;
             if h.ty == FRAME_SETTINGS && h.flags & FLAG_ACK == 0 {
                 got_settings_from_peer = true;
+                apply_settings(io, &payload, &mut peer_max_frame_size)?;
                 write_frame(io, FRAME_SETTINGS, FLAG_ACK, 0, &[])?;
             } else if h.ty == FRAME_GOAWAY {
                 return Err(Error::new(
@@ -4988,18 +5085,30 @@ pub mod http2 {
         }
 
         let header_block = encode_headers(headers);
+        if header_block.len() > peer_max_frame_size {
+            // CONTINUATION is not implemented, so an oversized header block cannot be
+            // sent legally; refusing is better than emitting a frame the peer must reject.
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "HTTP/2 request header block of {} bytes exceeds the peer's SETTINGS_MAX_FRAME_SIZE {peer_max_frame_size}",
+                    header_block.len()
+                ),
+            ));
+        }
         write_frame(io, FRAME_HEADERS, FLAG_END_HEADERS, 1, &header_block)?;
-        write_frame(io, FRAME_DATA, FLAG_END_STREAM, 1, body)?;
+        write_data(io, 1, body, peer_max_frame_size)?;
         // Belt-and-suspenders: also grow stream 1's own window explicitly, in case a
         // peer doesn't apply our SETTINGS_INITIAL_WINDOW_SIZE to this stream in time.
         write_frame(io, FRAME_WINDOW_UPDATE, 0, 1, &0x0fff_ffffu32.to_be_bytes())?;
 
         loop {
-            let (h, payload) = read_frame(io)?;
+            let (h, payload) = read_frame(io, BASE_MAX_FRAME_SIZE)?;
             match h.ty {
                 FRAME_SETTINGS => {
                     if h.flags & FLAG_ACK == 0 {
                         got_settings_from_peer = true;
+                        apply_settings(io, &payload, &mut peer_max_frame_size)?;
                         write_frame(io, FRAME_SETTINGS, FLAG_ACK, 0, &[])?;
                     }
                 }
@@ -5141,23 +5250,26 @@ pub mod http2 {
             // SETTINGS (read before we send HEADERS — see `unary_request`'s doc comment on why),
             // then HEADERS, DATA, and a stream-level WINDOW_UPDATE.
             let mut written = Cursor::new(conn.written[PREFACE.len()..].to_vec());
-            let (h1, _) = read_frame(&mut written).unwrap_or_else(|e| unreachable!("{e}"));
+            let (h1, _) = read_frame(&mut written, BASE_MAX_FRAME_SIZE)
+                .unwrap_or_else(|e| unreachable!("{e}"));
             assert_eq!(h1.ty, FRAME_SETTINGS);
-            let (h_wu, _) = read_frame(&mut written).unwrap_or_else(|e| unreachable!("{e}"));
+            let (h_wu, _) = read_frame(&mut written, BASE_MAX_FRAME_SIZE)
+                .unwrap_or_else(|e| unreachable!("{e}"));
             assert_eq!(h_wu.ty, FRAME_WINDOW_UPDATE);
             assert_eq!(
                 h_wu.stream_id, 0,
                 "the first WINDOW_UPDATE grows the connection-level window"
             );
-            let (h_ack, _) = read_frame(&mut written).unwrap_or_else(|e| unreachable!("{e}"));
+            let (h_ack, _) = read_frame(&mut written, BASE_MAX_FRAME_SIZE)
+                .unwrap_or_else(|e| unreachable!("{e}"));
             assert_eq!(h_ack.ty, FRAME_SETTINGS);
             assert_eq!(
                 h_ack.flags & FLAG_ACK,
                 FLAG_ACK,
                 "must ack the peer's SETTINGS"
             );
-            let (h2, headers_payload) =
-                read_frame(&mut written).unwrap_or_else(|e| unreachable!("{e}"));
+            let (h2, headers_payload) = read_frame(&mut written, BASE_MAX_FRAME_SIZE)
+                .unwrap_or_else(|e| unreachable!("{e}"));
             assert_eq!(h2.ty, FRAME_HEADERS);
             assert_eq!(h2.flags & FLAG_END_HEADERS, FLAG_END_HEADERS);
             let mut dec = HpackDecoder::new();
@@ -5165,17 +5277,126 @@ pub mod http2 {
                 .decode(&headers_payload)
                 .unwrap_or_else(|e| unreachable!("{e}"));
             assert_eq!(sent_headers[0], (":method".to_string(), "POST".to_string()));
-            let (h3, data_payload) =
-                read_frame(&mut written).unwrap_or_else(|e| unreachable!("{e}"));
+            let (h3, data_payload) = read_frame(&mut written, BASE_MAX_FRAME_SIZE)
+                .unwrap_or_else(|e| unreachable!("{e}"));
             assert_eq!(h3.ty, FRAME_DATA);
             assert_eq!(h3.flags & FLAG_END_STREAM, FLAG_END_STREAM);
             assert_eq!(data_payload, vec![0x00, 0x00, 0x00, 0x00, 0x00]);
-            let (h4, _) = read_frame(&mut written).unwrap_or_else(|e| unreachable!("{e}"));
+            let (h4, _) = read_frame(&mut written, BASE_MAX_FRAME_SIZE)
+                .unwrap_or_else(|e| unreachable!("{e}"));
             assert_eq!(h4.ty, FRAME_WINDOW_UPDATE);
             assert_eq!(
                 h4.stream_id, 1,
                 "the second WINDOW_UPDATE grows stream 1's own window"
             );
+        }
+
+        /// A connection scripted byte-for-byte, which PANICS if the client reads
+        /// past what was scripted: the tripwire for "nothing was allocated for a
+        /// declared length".
+        struct Scripted {
+            to_read: Cursor<Vec<u8>>,
+            written: Vec<u8>,
+        }
+        impl Read for Scripted {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let left = self.to_read.get_ref().len() - self.to_read.position() as usize;
+                assert!(
+                    left > 0,
+                    "read past the scripted bytes: the client asked for {} more",
+                    buf.len()
+                );
+                self.to_read.read(buf)
+            }
+        }
+        impl Write for Scripted {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// Regression (Orca item 343, strix deep pass): a 9-byte frame header could
+        /// declare 16 MiB - 1 and the client allocated and zero-filled that before
+        /// reading anything. It must be refused from the header, with a GOAWAY.
+        #[test]
+        fn a_frame_longer_than_we_advertised_is_refused_from_its_header() {
+            let mut script = Vec::new();
+            write_frame(&mut script, FRAME_SETTINGS, 0, 0, &[]).unwrap();
+            // DATA, stream 1, length 0xffffff (the 24-bit maximum), no payload.
+            script.extend_from_slice(&[0xff, 0xff, 0xff, FRAME_DATA, 0, 0, 0, 0, 1]);
+            let mut conn = Scripted {
+                to_read: Cursor::new(script),
+                written: Vec::new(),
+            };
+            let e = unary_request(&mut conn, &[(":method", "POST")], &[])
+                .err()
+                .expect("accepted a frame longer than SETTINGS_MAX_FRAME_SIZE");
+            assert_eq!(e.kind(), ErrorKind::InvalidData);
+            assert!(e.to_string().contains("SETTINGS_MAX_FRAME_SIZE"), "{e}");
+
+            // The peer is told why: a GOAWAY carrying FRAME_SIZE_ERROR (0x6).
+            let mut frames = &conn.written[PREFACE.len()..];
+            let mut goaway = None;
+            while frames.len() >= 9 {
+                let len =
+                    ((frames[0] as usize) << 16) | ((frames[1] as usize) << 8) | frames[2] as usize;
+                let ty = frames[3];
+                let p = &frames[9..9 + len];
+                if ty == FRAME_GOAWAY {
+                    goaway = Some(u32::from_be_bytes([p[4], p[5], p[6], p[7]]));
+                }
+                frames = &frames[9 + len..];
+            }
+            assert_eq!(goaway, Some(0x6));
+        }
+
+        /// The other direction of the same setting: what WE send stays within what
+        /// the peer advertised, so a request body larger than one frame is split.
+        #[test]
+        fn the_request_body_is_split_to_the_peer_advertised_frame_size() {
+            let mut script = Vec::new();
+            write_frame(
+                &mut script,
+                FRAME_SETTINGS,
+                0,
+                0,
+                &encode_settings(&[(0x5, 16 * 1024)]),
+            )
+            .unwrap();
+            write_frame(&mut script, FRAME_SETTINGS, FLAG_ACK, 0, &[]).unwrap();
+            write_frame(
+                &mut script,
+                FRAME_HEADERS,
+                FLAG_END_HEADERS | FLAG_END_STREAM,
+                1,
+                &[],
+            )
+            .unwrap();
+            let mut conn = FakeConn {
+                to_read: Cursor::new(script),
+                written: Vec::new(),
+            };
+            let body = vec![7u8; 40_000];
+            unary_request(&mut conn, &[(":method", "POST")], &body).unwrap();
+
+            let mut frames = &conn.written[PREFACE.len()..];
+            let mut data = Vec::new();
+            while frames.len() >= 9 {
+                let len =
+                    ((frames[0] as usize) << 16) | ((frames[1] as usize) << 8) | frames[2] as usize;
+                let ty = frames[3];
+                let p = &frames[9..9 + len];
+                if ty == FRAME_DATA {
+                    assert!(p.len() <= 16 * 1024, "DATA frame of {} bytes", p.len());
+                    data.extend_from_slice(p);
+                }
+                frames = &frames[9 + len..];
+            }
+            assert_eq!(data, body, "every byte sent, in order");
         }
     }
 }
