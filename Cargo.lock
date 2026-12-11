@@ -47,14 +47,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "apeiron"
-version = "0.1.0"
-source = "git+https://github.com/webfold-ai/apeiron?rev=e8dab3e1db6aa171c1981f75c59e46cfbc0e513a#e8dab3e1db6aa171c1981f75c59e46cfbc0e513a"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -347,7 +339,7 @@ dependencies = [
 name = "console-ws-proxy"
 version = "0.1.0"
 dependencies = [
- "apeiron 0.1.0 (git+https://github.com/webfold-ai/apeiron?rev=e8dab3e1db6aa171c1981f75c59e46cfbc0e513a)",
+ "apeiron",
  "async-trait",
  "base64 0.21.7",
  "bytes",
@@ -664,7 +656,7 @@ name = "edge-lb"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "apeiron 0.1.0 (git+https://github.com/webfold-ai/apeiron?rev=e8dab3e1db6aa171c1981f75c59e46cfbc0e513a)",
+ "apeiron",
  "chrono",
  "http",
  "rcgen",
@@ -3314,7 +3306,7 @@ dependencies = [
 name = "tas-lb"
 version = "0.1.0"
 dependencies = [
- "apeiron 0.1.0 (git+https://github.com/webfold-ai/apeiron?rev=e8dab3e1db6aa171c1981f75c59e46cfbc0e513a)",
+ "apeiron",
  "serde",
  "serde_json",
  "socket2",
@@ -3625,16 +3617,16 @@ dependencies = [
 name = "transport"
 version = "0.4.0"
 dependencies = [
- "apeiron 0.1.0 (git+https://github.com/webfold-ai/apeiron?rev=e8dab3e1db6aa171c1981f75c59e46cfbc0e513a)",
+ "apeiron",
  "aws-lc-rs",
  "bytes",
  "flate2",
  "pkarr",
  "rcgen",
- "secrecy",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
+ "secrecy",
  "serde",
  "serde_json",
  "tokio",
@@ -4190,7 +4182,7 @@ name = "wirefold"
 version = "0.1.0"
 source = "git+https://github.com/webfold-ai/wirefold?rev=98df8bfb8051fb24ca43ce3ddc446641684ef8f9#98df8bfb8051fb24ca43ce3ddc446641684ef8f9"
 dependencies = [
- "apeiron 0.1.0 (git+https://github.com/webfold-ai/apeiron?rev=1c3d4a1da565cde409f6f3cb343086aa6853eb9c)",
+ "apeiron",
  "wirefold_derive",
 ]
 
