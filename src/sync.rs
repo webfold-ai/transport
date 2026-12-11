@@ -4114,7 +4114,7 @@ pub mod http {
         MAX_RESPONSE_BYTES.load(Ordering::Relaxed)
     }
 
-    fn too_large() -> Error {
+    pub(super) fn too_large() -> Error {
         Error::new(
             ErrorKind::InvalidData,
             "HTTP response larger than the configured maximum (see http::set_max_response_bytes)",
@@ -5125,6 +5125,13 @@ pub mod http2 {
                     }
                 }
                 FRAME_DATA if h.stream_id == 1 => {
+                    // The same response cap the HTTP/1.1 path enforces, on the
+                    // DECODED body as it arrives: a peer that never sets
+                    // END_STREAM must not grow this vec to OOM.
+                    let cap = crate::sync::http::max_response_bytes();
+                    if payload.len() as u64 > cap.saturating_sub(response_body.len() as u64) {
+                        return Err(crate::sync::http::too_large());
+                    }
                     response_body.extend_from_slice(&payload);
                     if h.flags & FLAG_END_STREAM != 0 {
                         break;
@@ -5210,6 +5217,71 @@ pub mod http2 {
             )
             .unwrap();
             out
+        }
+
+        /// The response cap is process-wide, so the tests that move it take this
+        /// lock and restore the old value on drop.
+        static CAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        struct RestoreCap(u64);
+        impl Drop for RestoreCap {
+            fn drop(&mut self) {
+                crate::sync::http::set_max_response_bytes(self.0);
+            }
+        }
+
+        /// A response carrying `n` bytes of DATA in <= 16 KiB frames, then trailers.
+        fn canned_response_with_data(n: usize) -> Vec<u8> {
+            let mut out = Vec::new();
+            write_frame(&mut out, FRAME_SETTINGS, 0, 0, &[]).unwrap();
+            write_frame(&mut out, FRAME_SETTINGS, FLAG_ACK, 0, &[]).unwrap();
+            let mut hdr_block = Vec::new();
+            crate::sync::hpack::encode_header(&mut hdr_block, ":status", "200");
+            write_frame(&mut out, FRAME_HEADERS, FLAG_END_HEADERS, 1, &hdr_block).unwrap();
+            for chunk in vec![0x41u8; n].chunks(16 * 1024) {
+                write_frame(&mut out, FRAME_DATA, 0, 1, chunk).unwrap();
+            }
+            let mut trailer_block = Vec::new();
+            crate::sync::hpack::encode_header(&mut trailer_block, "grpc-status", "0");
+            write_frame(
+                &mut out,
+                FRAME_HEADERS,
+                FLAG_END_HEADERS | FLAG_END_STREAM,
+                1,
+                &trailer_block,
+            )
+            .unwrap();
+            out
+        }
+
+        /// Regression (Orca item 343, strix deep pass): the h2 gRPC read loop had no
+        /// body cap at all, so a peer that never sets END_STREAM grew the client to OOM.
+        /// It now obeys the same cap as the HTTP/1.1 path, on the decoded bytes.
+        #[test]
+        fn a_grpc_body_past_the_response_cap_is_refused() {
+            let _guard = CAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _restore = RestoreCap(crate::sync::http::max_response_bytes());
+            crate::sync::http::set_max_response_bytes(8192);
+
+            // Exactly at the cap is a valid answer.
+            let mut conn = FakeConn {
+                to_read: Cursor::new(canned_response_with_data(8192)),
+                written: Vec::new(),
+            };
+            let r = unary_request(&mut conn, &[(":method", "POST")], &[])
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(r.body.len(), 8192);
+
+            // One byte past it is the typed refusal, not a bigger vec.
+            let mut conn = FakeConn {
+                to_read: Cursor::new(canned_response_with_data(8193)),
+                written: Vec::new(),
+            };
+            let e = unary_request(&mut conn, &[(":method", "POST")], &[])
+                .err()
+                .expect("accepted a body past the response cap");
+            assert_eq!(e.kind(), ErrorKind::InvalidData);
+            assert!(e.to_string().contains("configured maximum"), "{e}");
         }
 
         #[test]
