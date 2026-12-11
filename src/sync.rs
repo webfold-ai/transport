@@ -4114,7 +4114,7 @@ pub mod http {
         MAX_RESPONSE_BYTES.load(Ordering::Relaxed)
     }
 
-    fn too_large() -> Error {
+    pub(super) fn too_large() -> Error {
         Error::new(
             ErrorKind::InvalidData,
             "HTTP response larger than the configured maximum (see http::set_max_response_bytes)",
@@ -4149,11 +4149,13 @@ pub mod http {
     ) -> io::Result<Response> {
         let mut c = TlsClient::connect(host, port, verify)?;
         write_request(&mut c, host, port, method, path, extra_headers, body)?;
-        let raw = c.recv_all()?; // the Web sweep: decrypt records across all cores
-        parse_response(
-            &raw,
+        // Stream-decode through the SAME capped reader the plain path uses: reading
+        // the whole response first (recv_all) defeated the cap for memory purposes.
+        read_response_ext(
+            &mut c,
             method.eq_ignore_ascii_case("HEAD"),
             max_response_bytes(),
+            true,
         )
     }
 
@@ -4252,7 +4254,7 @@ pub mod http {
     /// overhead is bounded per line, never by a share of the body cap). `until_close` is for a
     /// `Connection: close` request: a response with neither Content-Length nor chunking then
     /// runs to end of stream, still capped at `max`.
-    fn read_response_ext<R: Read>(
+    pub(super) fn read_response_ext<R: Read>(
         conn: &mut R,
         head_only: bool,
         max: u64,
