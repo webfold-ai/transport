@@ -55,7 +55,9 @@
 
 use crate::native::NativeEndpoint;
 use crate::signed_dns::{Keypair, PublicKey};
-use crate::{BiStream, Connection, PeerAddr, PeerId, Transport};
+use crate::{
+    connect_pinned, BiStream, Connection, PeerAddr, PeerId, PinnedConnectError, Transport,
+};
 use apeiron::map::hashtrinity::crypto::blake3;
 use std::collections::HashSet;
 use std::fmt;
@@ -978,13 +980,14 @@ impl SyncClient {
         let addr = format!("{}:{}", peer.host, peer.port);
         let conn = tokio::time::timeout(
             self.io_timeout,
-            Transport::connect(&*self.endpoint, &addr, SYNC_ALPN),
+            connect_pinned(&*self.endpoint, &addr, SYNC_ALPN, &peer.peer_id),
         )
         .await
-        .map_err(|_| SyncError::Timeout)??;
-        if Connection::peer_id(&conn) != peer.peer_id {
-            return Err(SyncError::PeerMismatch);
-        }
+        .map_err(|_| SyncError::Timeout)?
+        .map_err(|error| match error {
+            PinnedConnectError::Connect(error) => SyncError::from(error),
+            PinnedConnectError::WrongPeer => SyncError::PeerMismatch,
+        })?;
         let (send, recv) = Connection::open_bi(&conn).await?;
         Ok((send, recv, conn))
     }

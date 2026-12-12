@@ -140,6 +140,10 @@ pub fn encode_message(msg: &GossipMessage) -> Vec<u8> {
 }
 
 /// Decode a gossip message from a byte buffer.
+///
+/// The length prefix is the peer's number: it is converted with `try_into` and added with
+/// `checked_add`, so a crafted `len` (`u64::MAX`, or one that wraps `104 + len`) is a clean
+/// `None`, never an overflow or an inverted slice range.
 pub fn decode_message(buf: &[u8]) -> Option<GossipMessage> {
     if buf.len() < 104 {
         return None;
@@ -149,15 +153,16 @@ pub fn decode_message(buf: &[u8]) -> Option<GossipMessage> {
     let origin: [u8; 32] = buf[64..96].try_into().ok()?;
     let mut len_bytes = [0u8; 8];
     len_bytes.copy_from_slice(&buf[96..104]);
-    let len = u64::from_le_bytes(len_bytes) as usize;
-    if buf.len() < 104 + len {
+    let len: usize = u64::from_le_bytes(len_bytes).try_into().ok()?;
+    let end = 104usize.checked_add(len)?;
+    if end > buf.len() {
         return None;
     }
     Some(GossipMessage {
         topic,
         hash,
         origin,
-        data: buf[104..104 + len].to_vec(),
+        data: buf[104..end].to_vec(),
     })
 }
 
@@ -303,7 +308,7 @@ impl GossipTopic {
     /// gossip is best-effort by construction, and one unreachable peer must not fail the publish
     /// for the reachable ones.
     pub async fn broadcast(&self, data: Bytes) -> Result<(), GossipError> {
-        use super::{Connection, Transport};
+        use super::{connect_pinned, Connection};
 
         let data_vec = data.to_vec();
         let hash = self.bus.broadcast(self.topic, data_vec.clone()).await;
@@ -320,7 +325,8 @@ impl GossipTopic {
         let framed = encode_message(&msg);
         for peer in &self.peers {
             let addr = format!("{}:{}", peer.host, peer.port);
-            let Ok(conn) = endpoint.connect(&addr, GOSSIP_ALPN).await else {
+            let Ok(conn) = connect_pinned(&**endpoint, &addr, GOSSIP_ALPN, &peer.peer_id).await
+            else {
                 continue;
             };
             let Ok((mut send, _recv)) = conn.open_bi().await else {
@@ -412,6 +418,32 @@ mod tests {
         assert!(decode_message(&[0u8; 50]).is_none());
     }
 
+    /// Regression (Orca item 343 lane D): the length prefix is the peer's number and was used
+    /// unchecked. `u64::MAX` overflowed `104 + len`; a length that wraps the sum inverted the
+    /// slice range. Both panicked the decoder; both are now a clean `None`.
+    #[test]
+    fn a_crafted_length_is_rejected_without_panicking() {
+        for len in [u64::MAX, u64::MAX - 103, u64::MAX - 50] {
+            let mut buf = vec![0u8; 104];
+            buf[96..104].copy_from_slice(&len.to_le_bytes());
+            assert!(decode_message(&buf).is_none(), "len {len} must be rejected");
+        }
+        // The ordinary truncated case: a length one past what the buffer holds.
+        let mut buf = vec![0u8; 104];
+        buf[96..104].copy_from_slice(&1u64.to_le_bytes());
+        assert!(decode_message(&buf).is_none());
+
+        // The decoder holds no state: a valid message still decodes after the rejects.
+        let msg = GossipMessage {
+            topic: topic_id_for("after"),
+            hash: blake3(b"after"),
+            origin: [7u8; 32],
+            data: b"still works".to_vec(),
+        };
+        let decoded = decode_message(&encode_message(&msg)).expect("valid message decodes");
+        assert_eq!(decoded.data, msg.data);
+    }
+
     #[tokio::test]
     async fn bus_delivers_only_joined_topics() {
         let bus = GossipBus::new([1u8; 32]);
@@ -457,6 +489,53 @@ mod tests {
             .await
             .expect("peer received within timeout");
         assert_eq!(got.as_deref(), Some(&b"over the wire"[..]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn networked_broadcast_writes_no_frame_to_an_unexpected_identity() {
+        use super::super::{Connection, PeerAddr, Transport};
+        use std::time::Duration;
+
+        let sender = Arc::new(NativeEndpoint::bind("127.0.0.1:0").await.expect("sender"));
+        let wrong = NativeEndpoint::bind("127.0.0.1:0")
+            .await
+            .expect("wrong peer");
+        let right = NativeEndpoint::bind("127.0.0.1:0")
+            .await
+            .expect("right peer");
+        let wrong_addr: std::net::SocketAddr = wrong.local_addr().unwrap().parse().unwrap();
+        let topic = GossipTopic::join_networked(
+            sender,
+            topic_id_for("pinned-fanout"),
+            vec![PeerAddr::new(right.id(), "127.0.0.1", wrong_addr.port())],
+        )
+        .await
+        .unwrap();
+
+        let observe = async {
+            let connection = wrong.accept().await.expect("authenticated connection");
+            // The sender never opens a stream on this connection: `accept_bi` either reports
+            // the closed connection, or (if it raced the close) hands back a stream whose read
+            // reports EOF. Either way, no frame was written to the unexpected identity.
+            match connection.accept_bi().await {
+                Ok((_send, mut receive)) => {
+                    let mut frame = [0; 1];
+                    assert_eq!(
+                        receive.read(&mut frame).await.unwrap_err().kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                    );
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+                }
+            }
+        };
+        let (sent, checked) = tokio::join!(
+            topic.broadcast(Bytes::from_static(b"fixture payload")),
+            tokio::time::timeout(Duration::from_secs(5), observe)
+        );
+        sent.unwrap();
+        checked.expect("the target observed a closed connection");
     }
 
     #[tokio::test]

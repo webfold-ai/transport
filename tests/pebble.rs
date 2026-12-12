@@ -822,7 +822,7 @@ async fn the_engine_renews_early_when_pebbles_renewal_info_says_so() {
         ))
         .header(
             transport::http_types::header::CONTENT_TYPE,
-            "application/json",
+            transport::http_types::HeaderValue::from_static("application/json"),
         )
         .body(set.into_bytes())
         .send()

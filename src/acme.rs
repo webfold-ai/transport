@@ -71,7 +71,7 @@ use serde_json::{json, Value};
 use crate::certkey::{CertKeyGen, KeyAlg, KeyPolicy, OsCertKeyGen};
 use crate::edge::CertMaterial;
 use crate::http_client::Client;
-use crate::http_types::header;
+use crate::http_types::{header, HeaderValue};
 
 /// Let's Encrypt's real production and staging directories — the two URLs any real deployment
 /// actually points at. Not fetched by default; callers pass one to [`AcmeClient::new`].
@@ -1263,7 +1263,10 @@ impl AcmeClient {
                 bounded(self.opts.request_timeout, "an ACME request", async {
                     let resp = Client::new()
                         .post(url)
-                        .header(header::CONTENT_TYPE, "application/jose+json")
+                        .header(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/jose+json"),
+                        )
                         .body(jws.into_bytes())
                         .send()
                         .await?;
