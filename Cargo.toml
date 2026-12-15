@@ -57,7 +57,7 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 # One apeiron for every crate in the graph: `apeiron::map::hashtrinity::Table<K, V>` crosses crate boundaries,
 # so two apeiron SourceIds would be two incompatible types (E0308). This URL at this rev, no branch, no `.git`.
-apeiron = { version = "0.1.0", git = "https://github.com/webfold-ai/apeiron", rev = "1c3d4a1da565cde409f6f3cb343086aa6853eb9c" }
+apeiron = { version = "0.2.0", git = "https://github.com/webfold-ai/apeiron", tag = "v0.2.0" }
 secrecy = "0.10"
 rustls-pki-types = "1"
 rustls-native-certs = "0.8"
@@ -110,7 +110,7 @@ publish = false
 
 [workspace.dependencies]
 transport = { path = "." }
-apeiron = { git = "https://github.com/webfold-ai/apeiron", rev = "1c3d4a1da565cde409f6f3cb343086aa6853eb9c" }
+apeiron = { git = "https://github.com/webfold-ai/apeiron", tag = "v0.2.0" }
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 futures = "0.3"
@@ -134,7 +134,7 @@ tempfile = "3"
 # Reuse the existing canonical Cache trait and implementations directly.
 # hosting-runtime/cache-client re-exports this SAME trait; no new cache/store.
 saga-cache = { git = "https://github.com/Tasmanian-Cloud/saga", rev = "c82647b7094aba9e3fb673b1b1b5577a6af759cb" }
-kleis = { git = "https://github.com/webfold-ai/iotadb", rev = "208e6e94a2ad00c226c2030776045f8d465cdb93", package = "kleis" }
+kleis = { git = "https://github.com/webfold-ai/iotadb", tag = "v0.2.1", package = "kleis" }
 saga-pipeline = { git = "https://github.com/Tasmanian-Cloud/saga", rev = "c82647b7094aba9e3fb673b1b1b5577a6af759cb" }
 servelet-core = { git = "https://github.com/webfold-ai/servelet", rev = "fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb" }
 servelet-h1 = { git = "https://github.com/webfold-ai/servelet", rev = "fbaaaadc2d64236f8f2f3079bd9fde2dbd4a52bb" }

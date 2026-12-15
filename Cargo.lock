@@ -47,6 +47,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "apeiron"
+version = "0.2.0"
+source = "git+https://github.com/webfold-ai/apeiron?tag=v0.2.0#e98d525f3cbe10f8a2a93bf21af235bfc750235e"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -339,7 +347,7 @@ dependencies = [
 name = "console-ws-proxy"
 version = "0.5.0"
 dependencies = [
- "apeiron",
+ "apeiron 0.2.0",
  "async-trait",
  "base64 0.21.7",
  "bytes",
@@ -656,7 +664,7 @@ name = "edge-lb"
 version = "0.5.0"
 dependencies = [
  "anyhow",
- "apeiron",
+ "apeiron 0.2.0",
  "chrono",
  "http",
  "rcgen",
@@ -1560,7 +1568,10 @@ dependencies = [
 [[package]]
 name = "kleis"
 version = "0.1.0"
-source = "git+https://github.com/webfold-ai/iotadb?rev=208e6e94a2ad00c226c2030776045f8d465cdb93#208e6e94a2ad00c226c2030776045f8d465cdb93"
+source = "git+https://github.com/webfold-ai/iotadb?tag=v0.2.1#232f60489f7ccbf6fe6ea048bcc09ca3a8afc267"
+dependencies = [
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "lazy_static"
@@ -3306,7 +3317,7 @@ dependencies = [
 name = "tas-lb"
 version = "0.5.0"
 dependencies = [
- "apeiron",
+ "apeiron 0.2.0",
  "serde",
  "serde_json",
  "socket2",
@@ -3617,7 +3628,7 @@ dependencies = [
 name = "transport"
 version = "0.5.0"
 dependencies = [
- "apeiron",
+ "apeiron 0.2.0",
  "aws-lc-rs",
  "bytes",
  "flate2",
@@ -4182,7 +4193,7 @@ name = "wirefold"
 version = "0.1.0"
 source = "git+https://github.com/webfold-ai/wirefold?rev=98df8bfb8051fb24ca43ce3ddc446641684ef8f9#98df8bfb8051fb24ca43ce3ddc446641684ef8f9"
 dependencies = [
- "apeiron",
+ "apeiron 0.1.0",
  "wirefold_derive",
 ]
 
