@@ -82,6 +82,11 @@ path = "src/bin/meshd.rs"
 required-features = ["native"]
 
 [[bin]]
+name = "meshctl"
+path = "src/bin/meshctl.rs"
+required-features = ["native"]
+
+[[bin]]
 name = "syncfold"
 path = "src/bin/syncfold.rs"
 required-features = ["syncfold"]
