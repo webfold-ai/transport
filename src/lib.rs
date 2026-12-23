@@ -49,6 +49,8 @@ pub mod dialkey;
 /// Capability-scoped billing, telemetry, operations and notification planes.
 pub mod service_planes;
 pub mod discovery;
+/// T5: the grant record per (agent, host, capability) - issue, resolve, rotate, revoke.
+pub mod grant;
 /// The DNS wire format, native — RFC 1035 messages encoded and decoded here rather than by
 /// `hickory_proto` (`edge_dns`) or `simple-dns` (arriving through the `pkarr` crate). The naming
 /// twin of [`native`], which did the same for `iroh::Endpoint`.
