@@ -23,6 +23,7 @@
 //!   `(epoch, version)` are a fork ([`ApplyOutcome::Fork`]): the signer signed two histories.
 //!   Which `signer` is *authorised* for an `id` is the store's decision — the sync layer
 //!   carries the claim, [`SyncStore::apply`] decides.
+//! * **Content identity** — each LIST digest is the raw BDASL (CIDv1/raw/BLAKE3-256) identity of the exact signed wire bytes. GET replies must match the requested summary before the store sees them; CID identity does not confer authorisation.
 //! * **Bounded work** — every length is checked before allocation; every wait has a timeout.
 //!
 //! ## The protocol (one request/response at a time on the connection's single sealed stream)
@@ -317,6 +318,13 @@ impl SignedObject {
         blake3(&self.encode())
     }
 
+    /// Canonical binary raw BDASL CID of the complete signed wire object.
+    /// No public publication or authority is implied by this identifier.
+    #[must_use]
+    pub fn raw_bdasl_cid(&self) -> [u8; 36] {
+        self.summary().raw_bdasl_cid()
+    }
+
     /// The fixed-size key this object is listed under.
     #[must_use]
     pub fn id_hash(&self) -> [u8; 32] {
@@ -435,6 +443,34 @@ impl Summary {
     #[must_use]
     pub fn key(&self) -> SummaryKey {
         (self.kind.code(), self.id_hash)
+    }
+
+    /// Canonical CIDv1 / raw codec / BLAKE3-256, wrapping the existing digest.
+    /// This fixed profile is not a generic CID parser.
+    #[must_use]
+    pub fn raw_bdasl_cid(&self) -> [u8; 36] {
+        let mut cid = [0u8; 36];
+        cid[..4].copy_from_slice(&[1, 0x55, 0x1e, 32]);
+        cid[4..].copy_from_slice(&self.digest);
+        cid
+    }
+
+    /// Decode signed wire bytes retrieved from an authenticated private peer or
+    /// an independently authorised private object store. Require exact identity
+    /// and signature, then pass the object to the application's SyncStore::apply
+    /// for owner/key/epoch/tenant policy; this function does not grant authority.
+    pub fn decode_verified(&self, bytes: &[u8]) -> Result<SignedObject, SyncError> {
+        let object = SignedObject::decode(bytes)?;
+        if !self.matches(&object) {
+            return Err(SyncError::Protocol("object does not match summary"));
+        }
+        Ok(object)
+    }
+
+    fn matches(&self, object: &SignedObject) -> bool {
+        self.key() == (object.kind().code(), object.id_hash())
+            && (self.epoch, self.version) == object.order()
+            && self.digest == object.digest()
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
@@ -947,6 +983,8 @@ pub struct PullReport {
     pub forks: usize,
     /// Objects fetched that the store refused for any other reason.
     pub rejected: usize,
+    /// A peer advanced a requested object after LIST; retry on a later pull.
+    pub deferred: usize,
 }
 
 /// A dialer for the sync protocol.
@@ -1017,7 +1055,7 @@ impl SyncClient {
             return Ok(report);
         }
 
-        let mut want: Vec<(ObjectKind, [u8; 32])> = Vec::new();
+        let mut want: Vec<Summary> = Vec::new();
         let mut after: Option<SummaryKey> = None;
         loop {
             let mut req = Vec::with_capacity(36);
@@ -1065,7 +1103,7 @@ impl SyncClient {
                 }
                 last = Some(s.key());
                 if peer_is_ahead(store, &s) {
-                    want.push((s.kind, s.id_hash));
+                    want.push(s);
                 }
             }
             if !r.is_empty() {
@@ -1078,16 +1116,16 @@ impl SyncClient {
         }
 
         for chunk in want.chunks(MAX_GET_IDS) {
-            let mut pending: Vec<(ObjectKind, [u8; 32])> = chunk.to_vec();
+            let mut pending: Vec<Summary> = chunk.to_vec();
             // The peer may return fewer than asked (size cap): ask again for the remainder.
             for _ in 0..MAX_GET_IDS {
                 if pending.is_empty() {
                     break;
                 }
                 let mut req = vec![u8::try_from(pending.len()).unwrap_or(u8::MAX)];
-                for (k, h) in &pending {
-                    req.push(k.code());
-                    req.extend_from_slice(h);
+                for summary in &pending {
+                    req.push(summary.kind.code());
+                    req.extend_from_slice(&summary.id_hash);
                 }
                 send_msg(&mut *send, T_GET, &req).await?;
                 let (ty, body) = recv_msg(&mut *recv, t).await?;
@@ -1098,8 +1136,14 @@ impl SyncClient {
                 if objs.is_empty() {
                     break; // the peer no longer holds what it listed
                 }
-                for o in objs {
-                    pending.retain(|(k, h)| !(*k == o.kind() && *h == o.id_hash()));
+                // Validate the entire returned batch before any store mutation.
+                let classified = validate_get_reply(&pending, objs)?;
+                for (o, exact) in classified {
+                    pending.retain(|s| s.key() != (o.kind().code(), o.id_hash()));
+                    if !exact {
+                        report.deferred += 1;
+                        continue;
+                    }
                     match store.apply(o, peer.peer_id) {
                         ApplyOutcome::Applied => report.applied += 1,
                         ApplyOutcome::Duplicate | ApplyOutcome::Stale => report.redundant += 1,
@@ -1142,6 +1186,33 @@ impl SyncClient {
         }
         Ok(out)
     }
+}
+
+/// Enforce the authenticated LIST/GET contract independently of signature
+/// verification. A concurrent monotonic update may legitimately have replaced
+/// the advertised snapshot; defer it rather than applying unannounced bytes.
+fn validate_get_reply(
+    pending: &[Summary],
+    objects: Vec<SignedObject>,
+) -> Result<Vec<(SignedObject, bool)>, SyncError> {
+    let mut seen = HashSet::new();
+    let mut result = Vec::with_capacity(objects.len());
+    for object in objects {
+        let key = (object.kind().code(), object.id_hash());
+        let expected = pending
+            .iter()
+            .find(|s| s.key() == key)
+            .ok_or(SyncError::Protocol("unsolicited object"))?;
+        if !seen.insert(key) {
+            return Err(SyncError::Protocol("duplicate object in reply"));
+        }
+        let exact = expected.matches(&object);
+        if !exact && object.order() <= (expected.epoch, expected.version) {
+            return Err(SyncError::Protocol("object does not match summary"));
+        }
+        result.push((object, exact));
+    }
+    Ok(result)
 }
 
 /// Whether the peer's summary describes something we should fetch: we hold nothing for the id,
@@ -1238,6 +1309,34 @@ mod tests {
                 Some(_) => ApplyOutcome::Stale,
             }
         }
+    }
+
+    #[test]
+    fn raw_bdasl_identity_binds_signed_bytes_and_reply() {
+        let original = obj(1, ObjectKind::Update, "example.", 1, 7, b"zone");
+        let summary = original.summary();
+        let cid = summary.raw_bdasl_cid();
+        assert_eq!(&cid[..4], &[1, 0x55, 0x1e, 32]);
+        assert_eq!(&cid[4..], &original.digest());
+        assert_eq!(cid, original.raw_bdasl_cid());
+        assert_eq!(
+            summary.decode_verified(&original.encode()).unwrap(),
+            original
+        );
+        let mut corrupted = original.encode();
+        corrupted[0] ^= 1;
+        assert!(summary.decode_verified(&corrupted).is_err());
+        let fork = obj(1, ObjectKind::Update, "example.", 1, 7, b"fork");
+        assert!(summary.decode_verified(&fork.encode()).is_err());
+        assert!(validate_get_reply(&[summary], vec![fork]).is_err());
+        let other = obj(1, ObjectKind::Update, "other.example.", 1, 7, b"other");
+        assert!(validate_get_reply(&[summary], vec![original.clone(), other]).is_err());
+        assert!(validate_get_reply(&[summary], vec![original.clone(), original.clone()]).is_err());
+        let newer = obj(1, ObjectKind::Update, "example.", 1, 8, b"new");
+        assert!(!validate_get_reply(&[summary], vec![newer]).unwrap()[0].1);
+        let stale = obj(1, ObjectKind::Update, "example.", 1, 6, b"old");
+        assert!(validate_get_reply(&[summary], vec![stale]).is_err());
+        assert!(validate_get_reply(&[summary], vec![original]).unwrap()[0].1);
     }
 
     #[test]
@@ -1416,6 +1515,68 @@ mod tests {
         assert_eq!(root_of(&*store_a), root_of(&*store_b));
         let again = client.pull(&addr_a, &*store_b).await.unwrap();
         assert!(again.in_sync);
+        tx.send(true).unwrap();
+        srv.await.unwrap();
+    }
+
+    /// A peer can change its state between LIST and GET, or lie about its
+    /// advertised digest. Even a correctly signed substitution must not apply.
+    #[tokio::test]
+    async fn private_pull_refuses_substitution_and_defers_concurrent_advance() {
+        struct Advertised {
+            announced: Summary,
+            returned: Mutex<SignedObject>,
+        }
+        impl SyncStore for Advertised {
+            fn summaries(&self, after: Option<SummaryKey>, limit: usize) -> Vec<Summary> {
+                if limit > 0 && after.is_none_or(|a| self.announced.key() > a) {
+                    vec![self.announced]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn get(&self, _kind: ObjectKind, _id: &[u8; 32]) -> Option<SignedObject> {
+                Some(self.returned.lock().unwrap().clone())
+            }
+            fn apply(&self, _object: SignedObject, _from: PeerId) -> ApplyOutcome {
+                ApplyOutcome::Unauthorized
+            }
+        }
+        let original = obj(1, ObjectKind::Update, "example.", 1, 7, b"zone");
+        let peer_store = Arc::new(Advertised {
+            announced: original.summary(),
+            returned: Mutex::new(obj(1, ObjectKind::Update, "example.", 1, 7, b"fork")),
+        });
+        let (ep_a, addr_a) = node("zs-cid-server").await;
+        let (ep_b, _) = node("zs-cid-client").await;
+        let policy = Arc::new(PeerPolicy::new().with_peer(Transport::id(&*ep_b)));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let srv = tokio::spawn(serve(
+            ep_a,
+            peer_store.clone(),
+            policy,
+            SessionLimits::default(),
+            rx,
+        ));
+        let client = SyncClient::new(ep_b, Duration::from_secs(5));
+        let local = MemStore::default();
+        assert_eq!(
+            client.pull(&addr_a, &local).await,
+            Err(SyncError::Protocol("object does not match summary"))
+        );
+        assert!(local.summaries(None, 10).is_empty());
+        *peer_store.returned.lock().unwrap() =
+            obj(1, ObjectKind::Update, "example.", 1, 8, b"advanced");
+        let r = client.pull(&addr_a, &local).await.unwrap();
+        assert_eq!((r.applied, r.deferred), (0, 1));
+        assert!(local.summaries(None, 10).is_empty());
+        *peer_store.returned.lock().unwrap() = original.clone();
+        let r = client.pull(&addr_a, &local).await.unwrap();
+        assert_eq!((r.applied, r.deferred), (1, 0));
+        assert_eq!(
+            local.get(original.kind(), &original.id_hash()),
+            Some(original)
+        );
         tx.send(true).unwrap();
         srv.await.unwrap();
     }
